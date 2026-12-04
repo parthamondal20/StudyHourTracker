@@ -48,7 +48,7 @@ The goal is to make studying more organized by providing subject-wise time track
 Clone the repository:
 
 ```bash
-git clone <YOUR_REPOSITORY_URL>
+git clone <https://github.com/parthamondal20/StudyHourTracker.git>
 ```
 
 Navigate to the project directory:
