@@ -1,56 +1,141 @@
-# Welcome to your Expo app 👋
+# 📚 StudyFlow – Study Hour Tracker
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+**StudyFlow** is a mobile application designed to help students track their study hours, manage daily learning goals, and monitor their test preparation progress.
 
-## Get started
+The goal is to make studying more organized by providing subject-wise time tracking, study sessions, test sessions, and progress summaries — all from one place.
 
-1. Install dependencies
+## ✨ Features
 
-   ```bash
-   npm install
-   ```
+- **Dashboard:** Get an overview of your daily study progress and learning activity.
+- **Subject Management:** Add and manage individual subjects.
+- **Study Timer:** Track the time spent learning and studying each subject.
+- **Test Timer:** Separately track time spent solving questions, practicing, and taking mock tests.
+- **Daily Goals:** Set daily study targets and monitor your progress.
+- **Study Streaks:** Keep track of consistent study habits.
+- **Study Calendar:** View your study activity over time.
+- **Offline First:** Designed to work without an internet connection or backend server.
 
-2. Start the app
+## 🛠️ Tech Stack
 
-   ```bash
-   npx expo start
-   ```
+| Technology | Purpose |
+|---|---|
+| React Native | Mobile application development |
+| Expo | Development and build tooling |
+| TypeScript | Type safety |
+| Expo Router | File-based navigation |
+| NativeWind | Styling with Tailwind CSS |
+| SQLite | Local database and persistent storage |
+| Ionicons | Application icons |
 
-In the output, you'll find options to open the app in a
+## 📱 Application Screens
 
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
+1. **Home Dashboard** – Daily statistics and subject overview.
+2. **Daily Targets** – Manage study goals.
+3. **Focus & Test Timer** – Track study and practice sessions.
+4. **Study Calendar** – Review study activity.
+5. **Subject Details** – View individual subject progress.
 
-You can start developing by editing the files inside the **src/app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
+## 🚀 Getting Started
 
-## Get a fresh project
+### Prerequisites
 
-When you're ready, run:
+- Node.js
+- npm
+- Expo Go or an Android development environment
+
+### Installation
+
+Clone the repository:
 
 ```bash
-npm run reset-project
+git clone <YOUR_REPOSITORY_URL>
 ```
 
-This command will move the starter code to the **example** directory and create a blank **src/app** directory where you can start developing.
+Navigate to the project directory:
 
-### Other setup steps
+```bash
+cd StudyHourTracker
+```
 
-- To set up ESLint for linting, run `npx expo lint`, or follow our guide on ["Using ESLint and Prettier"](https://docs.expo.dev/guides/using-eslint/)
-- If you'd like to set up unit testing, follow our guide on ["Unit Testing with Jest"](https://docs.expo.dev/develop/unit-testing/)
-- Learn more about the TypeScript setup in this template in our guide on ["Using TypeScript"](https://docs.expo.dev/guides/typescript/)
+Install dependencies:
 
-## Learn more
+```bash
+npm install
+```
 
-To learn more about developing your project with Expo, look at the following resources:
+Start the Expo development server:
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+```bash
+npx expo start
+```
 
-## Join the community
+You can then open the application using Expo Go or an Android emulator.
 
-Join our community of developers creating universal apps.
+## 📂 Project Structure
 
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+```text
+StudyHourTracker/
+│
+├── src/
+│   ├── app/
+│   │   ├── (tabs)/
+│   │   │   ├── index.tsx
+│   │   │   ├── targets.tsx
+│   │   │   ├── focus.tsx
+│   │   │   └── calendar.tsx
+│   │   │
+│   │   ├── subject/
+│   │   ├── session/
+│   │   └── _layout.tsx
+│   │
+│   ├── components/
+│   ├── database/
+│   ├── hooks/
+│   ├── services/
+│   ├── types/
+│   └── utils/
+│
+├── assets/
+├── app.json
+├── package.json
+└── README.md
+```
+
+*The structure may evolve as development progresses.*
+
+## 🗄️ Database & Architecture
+
+StudyFlow follows a **local-first architecture**.
+
+- SQLite is used for on-device data storage.
+- No backend server is required.
+- No internet connection is required for core functionality.
+- Study sessions and subject information will be stored locally.
+- Study and test durations are tracked separately.
+
+## 🗺️ Development Roadmap
+
+- [x] Initial Expo and React Native setup
+- [x] Dashboard UI
+- [x] Subject listing screen
+- [x] Subject details navigation
+- [x] Basic study timer
+- [ ] SQLite database integration
+- [ ] Persistent subject management
+- [ ] Persistent study and test sessions
+- [ ] Daily target management
+- [ ] Automatic progress calculations
+- [ ] Study streak calculation
+- [ ] Study calendar
+- [ ] Dashboard statistics from real data
+- [ ] UI improvements and testing
+
+## 🎯 Project Goal
+
+The main objective of StudyFlow is to help students understand how they spend their study time, maintain consistency, and prepare more effectively for exams.
+
+**Study smarter. Stay consistent. Track your progress.**
+
+---
+
+⭐ If you find this project interesting, feel free to explore and contribute.
