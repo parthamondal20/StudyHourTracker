@@ -1,4 +1,4 @@
-import FloatingTabBar from "@/components/UI/FloatingTabBar";
+import FloatingTabBar from "@/components/ui/FloatingTabBar";
 import { Tabs } from "expo-router";
 
 export default function TabsLayout() {

@@ -1,10 +1,21 @@
+import { DATABASE_NAME, initDatabase } from "@/db/database";
+import { createTables } from "@/db/schema";
 import { Stack } from "expo-router";
+import { SQLiteProvider } from "expo-sqlite";
 import "../../global.css";
-
+async function initializeDatabase(db: any) {
+  await initDatabase(db);
+  await createTables(db);
+}
 export default function RootLayout() {
   return (
-    <Stack screenOptions={{ headerShown: false }}>
-      <Stack.Screen name="(tabs)" />
-    </Stack>
+    <SQLiteProvider
+      databaseName={DATABASE_NAME}
+      onInit={initializeDatabase}
+    >
+      <Stack screenOptions={{ headerShown: false }}>
+        <Stack.Screen name="(tabs)" />
+      </Stack>
+    </SQLiteProvider>
   );
 }
