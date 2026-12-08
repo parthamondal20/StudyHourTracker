@@ -1,10 +1,10 @@
 {
   "expo": {
-    "name": "StudyHourTracker",
-    "slug": "StudyHourTracker",
+    "name": "Monograph",
+    "slug": "Monograph",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/images/icon.png",
+    "icon": "./assets/images/monograph.png",
     "scheme": "studyhourtracker",
     "userInterfaceStyle": "automatic",
     "ios": {
@@ -25,9 +25,7 @@
       ],
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
-        "backgroundImage": "./assets/images/android-icon-background.png",
-        "monochromeImage": "./assets/images/android-icon-monochrome.png"
+        "foregroundImage": "./assets/images/monograph.png"
       },
       "predictiveBackGestureEnabled": false,
       "package": "com.anonymous.StudyHourTracker"
