@@ -14,6 +14,7 @@ export default function TabsLayout() {
       <Tabs.Screen name="targets" options={{ title: "Targets" }} />
       <Tabs.Screen name="focus" options={{ title: "Focus" }} />
       <Tabs.Screen name="calendar" options={{ title: "Calendar" }} />
+      <Tabs.Screen name="statistics" options={{ title: "Stats" }} />
     </Tabs>
   );
 }

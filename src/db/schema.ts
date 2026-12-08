@@ -1,3 +1,4 @@
+// src/db/schema.ts
 import type { SQLiteDatabase } from "expo-sqlite";
 
 async function hasColumn(db: SQLiteDatabase, table: string, column: string) {
@@ -5,9 +6,26 @@ async function hasColumn(db: SQLiteDatabase, table: string, column: string) {
   return cols.some((c) => c.name === column);
 }
 
+
+export async function dropAllTables(db: SQLiteDatabase) {
+  // Children first, then parents, so foreign keys never block a drop
+  await db.execAsync(`
+    DROP TABLE IF EXISTS study_sessions;
+    DROP TABLE IF EXISTS daily_targets;
+    DROP TABLE IF EXISTS subjects;
+  `);
+  console.log("all tables dropped");
+}
+
 export async function createTables(db: SQLiteDatabase) {
   try {
     await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS subjects (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+
       CREATE TABLE IF NOT EXISTS daily_targets (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         subject_id INTEGER NOT NULL,
@@ -33,19 +51,42 @@ export async function createTables(db: SQLiteDatabase) {
       );
 
       CREATE INDEX IF NOT EXISTS idx_sessions_date ON study_sessions (session_date);
+      CREATE INDEX IF NOT EXISTS idx_targets_date ON daily_targets (target_date);
     `);
 
-    // Migrations for tables created before these columns existed
+    // ---------- Migrations for databases created by older versions ----------
+
+    if (!(await hasColumn(db, "subjects", "created_at"))) {
+      // SQLite can't add a column with a non-constant default, so add it plain
+      await db.execAsync("ALTER TABLE subjects ADD COLUMN created_at TEXT");
+      await db.execAsync(
+        "UPDATE subjects SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL"
+      );
+    }
+
     if (!(await hasColumn(db, "daily_targets", "test_minutes"))) {
       await db.execAsync(
         "ALTER TABLE daily_targets ADD COLUMN test_minutes INTEGER NOT NULL DEFAULT 0"
       );
     }
+
     if (!(await hasColumn(db, "study_sessions", "kind"))) {
       await db.execAsync(
         "ALTER TABLE study_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'study'"
       );
     }
+
+    if (!(await hasColumn(db, "study_sessions", "mode"))) {
+      await db.execAsync(
+        "ALTER TABLE study_sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'stopwatch'"
+      );
+    }
+
+    if (!(await hasColumn(db, "study_sessions", "started_at"))) {
+      await db.execAsync("ALTER TABLE study_sessions ADD COLUMN started_at TEXT");
+    }
+
+    console.log("tables ready");
   } catch (error) {
     console.log("failed to create tables:", error);
   }

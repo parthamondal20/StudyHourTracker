@@ -1,10 +1,11 @@
 import { DATABASE_NAME, initDatabase } from "@/db/database";
-import { createTables } from "@/db/schema";
+import { createTables,dropAllTables } from "@/db/schema";
 import { Stack } from "expo-router";
 import { SQLiteProvider } from "expo-sqlite";
 import "../../global.css";
 async function initializeDatabase(db: any) {
   await initDatabase(db);
+  // await dropAllTables(db);
   await createTables(db);
 }
 export default function RootLayout() {

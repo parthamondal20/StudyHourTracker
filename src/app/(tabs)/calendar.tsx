@@ -1,28 +1,77 @@
 // src/app/(tabs)/calendar.tsx
-import SubjectProgress from "@/components/dashboard/SubjectProgress";
+import { getFloatingTabBarHeight } from "@/components/ui/FloatingTabBar";
 import { getDailyProgress, type DailyProgress } from "@/services/analyticsServices";
 import { getMonthSummary, type DaySummary, type MonthSummary } from "@/services/calendarServices";
-import { getSessionsByDate, type Session } from "@/services/sessionServices";
+import { deleteSession, getSessionsByDate, type Session } from "@/services/sessionServices";
 import { fmt } from "@/utils/time";
-import { useFocusEffect } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import { useSQLiteContext } from "expo-sqlite";
-import { useCallback, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import {
+  BookOpen,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  FileText,
+  Search,
+  Timer,
+  Trash2,
+  X,
+} from "lucide-react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Platform,
+  Pressable,
+  SectionList,
+  Text,
+  TextInput,
+  View,
+  ScrollView,
+  type TextStyle,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+/* ---------- Theme (same palette as the other files; move to a shared module) ---------- */
+
+const C = {
+  bg: "#121211",
+  surface: "#1A1A19",
+  inset: "#0E0E0D",
+  raised: "#262624",
+  track: "#3A3936",
+  hairline: "rgba(242, 240, 235, 0.08)",
+  hairlineStrong: "rgba(242, 240, 235, 0.24)",
+  text: "#F2F0EB",
+  textSecondary: "#A6A39B",
+  textMuted: "#726F68",
+  accent: "#E5A64B",
+  onAccent: "#1A1409",
+  // Semantic: meaning only, toned down to sit inside the palette.
+  met: "#8DB596",
+  partial: "#D1A45C",
+  missed: "#E08A80",
+};
+
+// Subject identity: muted, stable, keyed by name. Reuse this in every screen that shows a subject.
+const SUBJECT_TONES = ["#7FA6B8", "#A99BC4", "#8DB596", "#C98F7E", "#8FB0A8", "#9FB07A"];
+const subjectTone = (name: string) => {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return SUBJECT_TONES[h % SUBJECT_TONES.length];
+};
+
+const MONO = Platform.select({ ios: "Menlo", default: "monospace" });
+const ICON = { size: 16, strokeWidth: 1.5 } as const;
+const NUM: TextStyle = { fontFamily: MONO, fontVariant: ["tabular-nums"] };
+const H2: TextStyle = { color: C.text, fontSize: 16, fontWeight: "500" };
 
 /* ---------- Helpers ---------- */
 
-const WEEKDAYS = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+const WEEKDAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 const MONTHS = [
   "January", "February", "March", "April", "May", "June",
   "July", "August", "September", "October", "November", "December",
 ];
-
-const RED = "#f87171";
-const GREEN = "#34d399";
-const AMBER = "#fbbf24";
-const INDIGO = "#a5b4fc";
-const ORANGE = "#fdba74";
-const MUTED = "#64748b";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const toKey = (y: number, m: number, d: number) => `${y}-${pad(m + 1)}-${pad(d)}`;
@@ -30,18 +79,17 @@ const fromKey = (key: string) => {
   const [y, m, d] = key.split("-").map(Number);
   return new Date(y, m - 1, d);
 };
+const shortDate = (key: string) =>
+  fromKey(key).toLocaleDateString("en-US", { month: "short", day: "numeric" });
 
-// Compact label for the small day cells: 1h50, 2h, 45m
-const short = (minutes: number) => {
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  if (h === 0) return `${m}m`;
-  if (m === 0) return `${h}h`;
-  return `${h}h${pad(m)}`;
+const timeRangeLabel = (s: Session) => {
+  if (!s.started_at) return s.mode === "countdown" ? "Countdown" : "Stopwatch";
+  const start = new Date(s.started_at);
+  const end = new Date(start.getTime() + s.duration_minutes * 60 * 1000);
+  const f = (d: Date) =>
+    d.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  return `${f(start)}–${f(end)}`;
 };
-
-const timeLabel = (iso: string | null) =>
-  iso ? new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "";
 
 type DayStatus = "none" | "planned" | "met" | "partial" | "missed";
 
@@ -50,55 +98,245 @@ const dayStatus = (s: DaySummary | undefined, key: string, todayKey: string): Da
   if (key > todayKey) return "planned";
   const met = s.study_done >= s.study_target && s.test_done >= s.test_target;
   if (met) return "met";
-  if (key === todayKey) return "partial"; // today is still in progress
+  if (key === todayKey) return "partial";
   return s.study_done + s.test_done > 0 ? "partial" : "missed";
 };
 
 const STATUS_COLOR: Record<DayStatus, string> = {
   none: "transparent",
-  planned: "#64748b",
-  met: GREEN,
-  partial: AMBER,
-  missed: RED,
+  planned: C.textMuted,
+  met: C.met,
+  partial: C.partial,
+  missed: C.missed,
 };
 
-/** One line: label, done vs target, colored note (red = left/short, green = met/over). */
-function StatLine({
-  emoji,
-  label,
-  done,
-  target,
-  past,
-}: {
-  emoji: string;
-  label: string;
-  done: number;
-  target: number;
-  past: boolean;
-}) {
-  const diff = done - target;
-  const good = target > 0 ? diff >= 0 : done > 0;
-  const color = target === 0 && done === 0 ? MUTED : good ? GREEN : RED;
+/* Rows: a single session, or a run of 3+ back-to-back sessions on one subject. */
+type Row =
+  | { type: "single"; key: string; s: Session }
+  | { type: "group"; key: string; name: string; sessions: Session[]; total: number };
 
-  let note = "No target";
-  if (target > 0) {
-    if (diff > 0) note = `+${fmt(diff)} over`;
-    else if (diff === 0) note = "Target met";
-    else note = past ? `${fmt(-diff)} short` : `${fmt(-diff)} left`;
-  } else if (done > 0) {
-    note = `+${fmt(done)} extra`;
+type DaySection = {
+  key: string;
+  title: string;
+  total: number;
+  target: number;
+  data: Row[];
+};
+
+const buildRows = (list: Session[]): Row[] => {
+  const sorted = [...list].sort((a, b) => (b.started_at ?? "").localeCompare(a.started_at ?? ""));
+  const rows: Row[] = [];
+  let i = 0;
+  while (i < sorted.length) {
+    let j = i + 1;
+    while (j < sorted.length && sorted[j].name === sorted[i].name) j++;
+    const run = sorted.slice(i, j);
+    if (run.length >= 3) {
+      rows.push({
+        type: "group",
+        key: `g-${run[0].id}`,
+        name: run[0].name,
+        sessions: run,
+        total: run.reduce((t, s) => t + s.duration_minutes, 0),
+      });
+    } else {
+      run.forEach((s) => rows.push({ type: "single", key: `s-${s.id}`, s }));
+    }
+    i = j;
   }
+  return rows;
+};
+
+/* ---------- Small pieces ---------- */
+
+function StatusDot({ color, hollow }: { color: string; hollow?: boolean }) {
+  return (
+    <View
+      style={{
+        width: 6,
+        height: 6,
+        borderRadius: 3,
+        borderWidth: hollow ? 1 : 0,
+        borderColor: color,
+        backgroundColor: hollow ? "transparent" : color,
+      }}
+    />
+  );
+}
+
+function SessionRow({
+  s,
+  nested,
+  onDelete,
+}: {
+  s: Session;
+  nested?: boolean;
+  onDelete: (s: Session) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const isTest = s.kind === "test";
+  const KindIcon = isTest ? FileText : BookOpen;
+  const ModeIcon = s.mode === "countdown" ? Timer : Clock;
 
   return (
-    <View className="flex-1 rounded-2xl border border-slate-800 bg-slate-900 p-4">
-      <Text className="text-xs text-slate-400">
-        {emoji} {label}
-      </Text>
-      <Text className="mt-1 text-2xl font-bold text-white">{fmt(done)}</Text>
-      <Text className="mt-1 text-xs text-slate-400">
-        Target {target > 0 ? fmt(target) : "none"}
-      </Text>
-      <Text style={{ color, fontWeight: "700", fontSize: 12, marginTop: 6 }}>{note}</Text>
+    <Pressable
+      onPress={() => s.notes && setOpen((o) => !o)}
+      accessibilityRole="button"
+      accessibilityLabel={`${s.name}, ${fmt(s.duration_minutes)}`}
+      style={{
+        flexDirection: "row",
+        alignItems: "stretch",
+        gap: 12,
+        minHeight: 64,
+        paddingVertical: 12,
+        paddingLeft: nested ? 12 : 16,
+        paddingRight: 8,
+      }}
+    >
+      <View style={{ width: 4, borderRadius: 2, backgroundColor: subjectTone(s.name) }} />
+
+      <View style={{ flex: 1, justifyContent: "center" }}>
+        <Text numberOfLines={1} style={{ color: C.text, fontSize: 15, fontWeight: "500" }}>
+          {s.name}
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 4 }}>
+          <KindIcon {...ICON} color={C.textMuted} />
+          <ModeIcon {...ICON} color={C.textMuted} />
+          <Text numberOfLines={1} style={{ ...NUM, color: C.textSecondary, fontSize: 12, flexShrink: 1 }}>
+            {isTest ? "Test" : "Study"} · {timeRangeLabel(s)}
+          </Text>
+        </View>
+        {s.notes ? (
+          <Text
+            numberOfLines={open ? undefined : 1}
+            style={{ color: C.textSecondary, fontSize: 13, lineHeight: 20, marginTop: 8 }}
+          >
+            {s.notes}
+          </Text>
+        ) : null}
+      </View>
+
+      <View style={{ alignItems: "flex-end", justifyContent: "space-between" }}>
+        <Text style={{ ...NUM, color: C.text, fontSize: 14, fontWeight: "500", marginTop: 8 }}>
+          {fmt(s.duration_minutes)}
+        </Text>
+      </View>
+
+      <Pressable
+        onPress={() => onDelete(s)}
+        hitSlop={4}
+        accessibilityRole="button"
+        accessibilityLabel={`Delete ${s.name} session`}
+        style={({ pressed }) => ({
+          width: 40,
+          height: 40,
+          borderRadius: 10,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: pressed ? C.track : "transparent",
+        })}
+      >
+        <Trash2 {...ICON} color={C.textMuted} />
+      </Pressable>
+    </Pressable>
+  );
+}
+
+function GroupRow({ row, onDelete }: { row: Extract<Row, { type: "group" }>; onDelete: (s: Session) => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <View>
+      <Pressable
+        onPress={() => setOpen((o) => !o)}
+        accessibilityRole="button"
+        accessibilityState={{ expanded: open }}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 12,
+          minHeight: 64,
+          paddingVertical: 12,
+          paddingLeft: 16,
+          paddingRight: 16,
+        }}
+      >
+        <View style={{ width: 4, alignSelf: "stretch", borderRadius: 2, backgroundColor: subjectTone(row.name) }} />
+        <View style={{ flex: 1 }}>
+          <Text numberOfLines={1} style={{ color: C.text, fontSize: 15, fontWeight: "500" }}>
+            {row.name}
+          </Text>
+          <Text style={{ ...NUM, color: C.textSecondary, fontSize: 12, marginTop: 4 }}>
+            {row.sessions.length} sessions
+          </Text>
+        </View>
+        <Text style={{ ...NUM, color: C.text, fontSize: 14, fontWeight: "500" }}>{fmt(row.total)}</Text>
+        <View style={{ transform: [{ rotate: open ? "180deg" : "0deg" }] }}>
+          <ChevronDown {...ICON} color={C.textMuted} />
+        </View>
+      </Pressable>
+      {open &&
+        row.sessions.map((s) => (
+          <View key={s.id} style={{ borderTopWidth: 1, borderTopColor: C.hairline }}>
+            <SessionRow s={s} nested onDelete={onDelete} />
+          </View>
+        ))}
+    </View>
+  );
+}
+
+function EmptyState({
+  title,
+  action,
+  onAction,
+}: {
+  title: string;
+  action: string;
+  onAction: () => void;
+}) {
+  return (
+    <View
+      style={{
+        alignItems: "center",
+        marginHorizontal: 24,
+        paddingHorizontal: 24,
+        paddingVertical: 32,
+        borderRadius: 16,
+        borderWidth: 1,
+        borderColor: C.hairline,
+        backgroundColor: C.surface,
+      }}
+    >
+      <View
+        style={{
+          width: 48,
+          height: 48,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: C.hairline,
+          backgroundColor: C.inset,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        <Clock size={20} strokeWidth={1.5} color={C.textSecondary} />
+      </View>
+      <Text style={{ ...H2, marginTop: 16, textAlign: "center" }}>{title}</Text>
+      <Pressable
+        onPress={onAction}
+        accessibilityRole="button"
+        style={({ pressed }) => ({
+          height: 36,
+          marginTop: 16,
+          paddingHorizontal: 16,
+          borderRadius: 10,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: C.accent,
+          opacity: pressed ? 0.85 : 1,
+        })}
+      >
+        <Text style={{ color: C.onAccent, fontSize: 14, fontWeight: "500" }}>{action}</Text>
+      </Pressable>
     </View>
   );
 }
@@ -107,8 +345,17 @@ function StatLine({
 
 export default function CalendarScreen() {
   const db = useSQLiteContext();
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const floatingClearance = getFloatingTabBarHeight(insets.bottom) + 12;
+
   const now = new Date();
   const todayKey = toKey(now.getFullYear(), now.getMonth(), now.getDate());
+  const yesterdayKey = (() => {
+    const d = fromKey(todayKey);
+    d.setDate(d.getDate() - 1);
+    return toKey(d.getFullYear(), d.getMonth(), d.getDate());
+  })();
 
   const [year, setYear] = useState(now.getFullYear());
   const [month, setMonth] = useState(now.getMonth());
@@ -116,42 +363,60 @@ export default function CalendarScreen() {
 
   const [summary, setSummary] = useState<MonthSummary>({});
   const [progress, setProgress] = useState<DailyProgress[]>([]);
-  const [sessions, setSessions] = useState<Session[]>([]);
+  const [byDay, setByDay] = useState<Record<string, Session[]>>({});
   const [monthLoaded, setMonthLoaded] = useState<string | null>(null);
   const [dayLoaded, setDayLoaded] = useState<string | null>(null);
+
+  const [query, setQuery] = useState("");
+  const [subjectFilter, setSubjectFilter] = useState<string | null>(null);
+  const [hiddenIds, setHiddenIds] = useState<number[]>([]);
+  const [toastVisible, setToastVisible] = useState(false);
+
+  const listRef = useRef<SectionList<Row, DaySection>>(null);
 
   const monthId = `${year}-${month}`;
   const monthReady = monthLoaded === monthId;
   const dayReady = dayLoaded === selected;
-  const isPast = selected < todayKey;
+  const isCurrentMonth = year === now.getFullYear() && month === now.getMonth();
 
-  /* ----- Load month summary ----- */
+  /* ----- Load month: summary and every day's sessions ----- */
   const monthReq = useRef(0);
   const loadMonth = useCallback(async () => {
     const id = ++monthReq.current;
     try {
       const last = new Date(year, month + 1, 0).getDate();
-      const data = await getMonthSummary(db, toKey(year, month, 1), toKey(year, month, last));
+      const monthIndex = year * 12 + month;
+      const nowIndex = now.getFullYear() * 12 + now.getMonth();
+      const limit = monthIndex > nowIndex ? 0 : monthIndex === nowIndex ? now.getDate() : last;
+
+      const keys = Array.from({ length: limit }, (_, i) => toKey(year, month, i + 1));
+      const [data, lists] = await Promise.all([
+        getMonthSummary(db, toKey(year, month, 1), toKey(year, month, last)),
+        Promise.all(keys.map((k) => getSessionsByDate(db, k))),
+      ]);
       if (id !== monthReq.current) return;
+
+      const map: Record<string, Session[]> = {};
+      keys.forEach((k, i) => {
+        if (lists[i].length > 0) map[k] = lists[i];
+      });
       setSummary(data);
+      setByDay(map);
       setMonthLoaded(`${year}-${month}`);
     } catch (error) {
       console.log("Failed to load month:", error);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [db, year, month]);
 
-  /* ----- Load selected day details ----- */
+  /* ----- Load selected day progress (by subject) ----- */
   const dayReq = useRef(0);
   const loadDay = useCallback(async () => {
     const id = ++dayReq.current;
     try {
-      const [prog, sess] = await Promise.all([
-        getDailyProgress(db, selected),
-        getSessionsByDate(db, selected),
-      ]);
+      const prog = await getDailyProgress(db, selected);
       if (id !== dayReq.current) return;
       setProgress(prog);
-      setSessions(sess);
       setDayLoaded(selected);
     } catch (error) {
       console.log("Failed to load day:", error);
@@ -164,6 +429,48 @@ export default function CalendarScreen() {
       loadDay();
     }, [loadMonth, loadDay])
   );
+
+  /* ----- Delete with undo ----- */
+  const loadMonthRef = useRef(loadMonth);
+  loadMonthRef.current = loadMonth;
+  const loadDayRef = useRef(loadDay);
+  loadDayRef.current = loadDay;
+  const pendingRef = useRef<{ id: number; timer: ReturnType<typeof setTimeout> } | null>(null);
+
+  const commitPending = useCallback(async () => {
+    const p = pendingRef.current;
+    if (!p) return;
+    clearTimeout(p.timer);
+    pendingRef.current = null;
+    setToastVisible(false);
+    try {
+      await deleteSession(db, p.id);
+    } catch (error) {
+      console.log("Failed to delete session:", error);
+    }
+    await Promise.all([loadMonthRef.current(), loadDayRef.current()]);
+    setHiddenIds((h) => h.filter((x) => x !== p.id));
+  }, [db]);
+
+  const commitRef = useRef(commitPending);
+  commitRef.current = commitPending;
+  useEffect(() => () => void commitRef.current(), []);
+
+  const handleDelete = async (s: Session) => {
+    if (pendingRef.current) await commitPending();
+    setHiddenIds((h) => [...h, s.id]);
+    pendingRef.current = { id: s.id, timer: setTimeout(() => void commitRef.current(), 5000) };
+    setToastVisible(true);
+  };
+
+  const undoDelete = () => {
+    const p = pendingRef.current;
+    if (!p) return;
+    clearTimeout(p.timer);
+    pendingRef.current = null;
+    setHiddenIds((h) => h.filter((x) => x !== p.id));
+    setToastVisible(false);
+  };
 
   /* ----- Calendar grid ----- */
   const cells = useMemo(() => {
@@ -183,10 +490,7 @@ export default function CalendarScreen() {
     const m = d.getMonth();
     setYear(y);
     setMonth(m);
-    // Jump to today if we land on the current month, otherwise the 1st
-    setSelected(
-      y === now.getFullYear() && m === now.getMonth() ? todayKey : toKey(y, m, 1)
-    );
+    setSelected(y === now.getFullYear() && m === now.getMonth() ? todayKey : toKey(y, m, 1));
   };
 
   const goToday = () => {
@@ -195,330 +499,491 @@ export default function CalendarScreen() {
     setSelected(todayKey);
   };
 
-  /* ----- Month statistics ----- */
-  const stats = useMemo(() => {
-    let study = 0;
-    let test = 0;
-    let activeDays = 0;
-    let goalDays = 0;
-    let bestDay = { key: "", total: 0 };
+  /* ----- Filters and day sections ----- */
+  const subjectNames = useMemo(() => {
+    const names = new Set<string>();
+    Object.values(byDay).forEach((list) => list.forEach((s) => names.add(s.name)));
+    return Array.from(names).sort();
+  }, [byDay]);
 
-    Object.entries(summary).forEach(([key, s]) => {
-      const total = s.study_done + s.test_done;
-      study += s.study_done;
-      test += s.test_done;
-      if (total > 0) activeDays += 1;
-      if (total > bestDay.total) bestDay = { key, total };
-      if (dayStatus(s, key, todayKey) === "met") goalDays += 1;
-    });
+  const activeSubject = subjectFilter && subjectNames.includes(subjectFilter) ? subjectFilter : null;
+  const q = query.trim().toLowerCase();
+  const filtersOn = q.length > 0 || activeSubject !== null;
 
-    return { study, test, activeDays, goalDays, bestDay };
-  }, [summary, todayKey]);
+  const monthSessionCount = useMemo(
+    () => Object.values(byDay).reduce((n, list) => n + list.length, 0),
+    [byDay]
+  );
 
-  /* ----- Selected day numbers ----- */
-  const sel = summary[selected];
-  const selectedLabel = fromKey(selected).toLocaleDateString("en-US", {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-  });
-  const selStatus = dayStatus(sel, selected, todayKey);
-  const selDone = (sel?.study_done ?? 0) + (sel?.test_done ?? 0);
-  const selTarget = (sel?.study_target ?? 0) + (sel?.test_target ?? 0);
+  const sections = useMemo<DaySection[]>(() => {
+    return Object.keys(byDay)
+      .sort((a, b) => b.localeCompare(a))
+      .map((key) => {
+        const visible = byDay[key].filter(
+          (s) =>
+            !hiddenIds.includes(s.id) &&
+            (!activeSubject || s.name === activeSubject) &&
+            (!q || s.name.toLowerCase().includes(q) || (s.notes ?? "").toLowerCase().includes(q))
+        );
+        const sd = summary[key];
+        const title =
+          key === todayKey
+            ? `Today — ${shortDate(key)}`
+            : key === yesterdayKey
+              ? `Yesterday — ${shortDate(key)}`
+              : fromKey(key).toLocaleDateString("en-US", {
+                  weekday: "short",
+                  month: "short",
+                  day: "numeric",
+                });
+        return {
+          key,
+          title,
+          total: visible.reduce((t, s) => t + s.duration_minutes, 0),
+          target: (sd?.study_target ?? 0) + (sd?.test_target ?? 0),
+          data: buildRows(visible),
+        };
+      })
+      .filter((sec) => sec.data.length > 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [byDay, hiddenIds, activeSubject, q, summary, todayKey]);
 
-  const statusText: Record<DayStatus, string> = {
-    none: "No targets set",
-    planned: "🗓️ Planned",
-    met: "✅ All goals met",
-    partial: selected === todayKey ? "🟡 In progress" : "🟡 Partly done",
-    missed: "❌ Goals missed",
+  const selectDay = (key: string) => {
+    setSelected(key);
+    const idx = sections.findIndex((s) => s.key === key);
+    if (idx >= 0) {
+      listRef.current?.scrollToLocation({ sectionIndex: idx, itemIndex: 0, animated: true });
+    }
   };
 
-  return (
-    <View className="flex-1 bg-slate-950">
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 130 }}>
-        {/* Header */}
-        <View className="px-6 pb-4 pt-16">
-          <Text className="text-3xl font-bold text-white">Study Calendar</Text>
-          <Text className="mt-1 text-slate-400">Tap a day to see everything you did.</Text>
+  /* ----- Selected day: by subject ----- */
+  const subjectDurations = useMemo(
+    () =>
+      progress
+        .map((p) => ({
+          subject_id: p.subject_id,
+          name: p.name,
+          done: p.study_done + p.test_done,
+          target: p.study_target + p.test_target,
+        }))
+        .filter((item) => item.done > 0 || item.target > 0),
+    [progress]
+  );
+
+  const navButton = (pressed: boolean) => ({
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: C.hairline,
+    backgroundColor: pressed ? C.track : C.inset,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+  });
+
+  /* ---------- List header: title, controls, calendar, selected-day breakdown ---------- */
+  const header = (
+    <View>
+      {/* Title */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: 24,
+          paddingTop: 56,
+        }}
+      >
+        <Text style={{ color: C.text, fontSize: 28, fontWeight: "500" }}>History</Text>
+        {(selected !== todayKey || !isCurrentMonth) && (
+          <Pressable
+            onPress={goToday}
+            accessibilityRole="button"
+            accessibilityLabel="Jump to today"
+            style={({ pressed }) => ({
+              height: 36,
+              paddingHorizontal: 12,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: C.hairline,
+              backgroundColor: pressed ? C.track : C.surface,
+              alignItems: "center",
+              justifyContent: "center",
+            })}
+          >
+            <Text style={{ color: C.text, fontSize: 14, fontWeight: "500" }}>Today</Text>
+          </Pressable>
+        )}
+      </View>
+
+      {/* Search */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          height: 44,
+          marginHorizontal: 24,
+          marginTop: 24,
+          paddingHorizontal: 12,
+          borderRadius: 10,
+          borderWidth: 1,
+          borderColor: C.hairline,
+          backgroundColor: C.inset,
+        }}
+      >
+        <Search {...ICON} color={C.textMuted} />
+        <TextInput
+          value={query}
+          onChangeText={setQuery}
+          placeholder="Search subject or notes"
+          placeholderTextColor={C.textMuted}
+          selectionColor={C.accent}
+          returnKeyType="search"
+          accessibilityLabel="Search sessions"
+          style={{ flex: 1, height: 44, color: C.text, fontSize: 14, paddingVertical: 0 }}
+        />
+        {query.length > 0 && (
+          <Pressable onPress={() => setQuery("")} hitSlop={8} accessibilityRole="button" accessibilityLabel="Clear search">
+            <X {...ICON} color={C.textMuted} />
+          </Pressable>
+        )}
+      </View>
+
+      {/* Subject filter */}
+      {subjectNames.length > 1 && (
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={{ flexGrow: 0, marginTop: 12 }}
+          contentContainerStyle={{ paddingHorizontal: 24, gap: 8 }}
+        >
+          {[null, ...subjectNames].map((name) => {
+            const active = activeSubject === name;
+            return (
+              <Pressable
+                key={name ?? "all"}
+                onPress={() => setSubjectFilter(name)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                style={{
+                  height: 36,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  paddingHorizontal: 12,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: active ? C.hairlineStrong : C.hairline,
+                  backgroundColor: active ? C.raised : C.inset,
+                }}
+              >
+                {name && <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: subjectTone(name) }} />}
+                <Text style={{ fontSize: 14, fontWeight: "500", color: active ? C.text : C.textSecondary }}>
+                  {name ?? "All subjects"}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      )}
+
+      {/* Calendar card */}
+      <View
+        style={{
+          marginHorizontal: 24,
+          marginTop: 16,
+          padding: 16,
+          borderRadius: 16,
+          borderWidth: 1,
+          borderColor: C.hairline,
+          backgroundColor: C.surface,
+        }}
+      >
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            marginBottom: 12,
+          }}
+        >
+          <Pressable
+            onPress={() => changeMonth(-1)}
+            hitSlop={4}
+            accessibilityRole="button"
+            accessibilityLabel="Previous month"
+            style={({ pressed }) => navButton(pressed)}
+          >
+            <ChevronLeft {...ICON} color={C.textSecondary} />
+          </Pressable>
+
+          <Pressable onPress={goToday} accessibilityRole="button" style={{ alignItems: "center" }}>
+            <Text style={H2}>
+              {MONTHS[month]} {year}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => changeMonth(1)}
+            hitSlop={4}
+            accessibilityRole="button"
+            accessibilityLabel="Next month"
+            style={({ pressed }) => navButton(pressed)}
+          >
+            <ChevronRight {...ICON} color={C.textSecondary} />
+          </Pressable>
         </View>
 
-        {/* Month stats */}
-        <View className="mx-4 mb-4 rounded-3xl bg-indigo-600 p-5">
-          <Text className="text-sm text-indigo-100">
-            {MONTHS[month]} {year}
-          </Text>
-          <View className="mt-3 flex-row">
-            <View className="flex-1">
-              <Text className="text-xs text-indigo-100">📖 Study</Text>
-              <Text className="mt-1 text-2xl font-bold text-white">
-                {monthReady ? fmt(stats.study) : "—"}
-              </Text>
+        <View style={{ flexDirection: "row", marginBottom: 4 }}>
+          {WEEKDAYS.map((d) => (
+            <View key={d} style={{ width: "14.2857%", alignItems: "center", paddingVertical: 8 }}>
+              <Text style={{ color: C.textMuted, fontSize: 12, fontWeight: "500" }}>{d}</Text>
             </View>
-            <View className="flex-1">
-              <Text className="text-xs text-indigo-100">📝 Test</Text>
-              <Text className="mt-1 text-2xl font-bold text-white">
-                {monthReady ? fmt(stats.test) : "—"}
-              </Text>
-            </View>
-          </View>
-          <View className="mt-4 flex-row">
-            <View className="flex-1">
-              <Text className="text-xs text-indigo-100">📅 Active days</Text>
-              <Text className="mt-1 text-base font-bold text-white">
-                {monthReady ? stats.activeDays : "—"}
-              </Text>
-            </View>
-            <View className="flex-1">
-              <Text className="text-xs text-indigo-100">✅ Goal days</Text>
-              <Text className="mt-1 text-base font-bold text-white">
-                {monthReady ? stats.goalDays : "—"}
-              </Text>
-            </View>
-            <View className="flex-1">
-              <Text className="text-xs text-indigo-100">🏆 Best day</Text>
-              <Text className="mt-1 text-base font-bold text-white">
-                {monthReady && stats.bestDay.total > 0
-                  ? `${fromKey(stats.bestDay.key).getDate()} · ${fmt(stats.bestDay.total)}`
-                  : "—"}
-              </Text>
-            </View>
-          </View>
+          ))}
         </View>
 
-        {/* Calendar card */}
-        <View className="mx-4 rounded-3xl bg-slate-900 p-3">
-          <View className="mb-3 flex-row items-center justify-between px-2 pt-1">
-            <Pressable
-              onPress={() => changeMonth(-1)}
-              className="h-9 w-9 items-center justify-center rounded-full bg-slate-800 active:bg-slate-700"
-            >
-              <Text className="text-lg text-white">‹</Text>
-            </Pressable>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          {cells.map((day, i) => {
+            if (day === null) {
+              return <View key={`empty-${i}`} style={{ width: "14.2857%", height: 48 }} />;
+            }
 
-            <Pressable onPress={goToday} className="items-center">
-              <Text className="text-lg font-bold text-white">
-                {MONTHS[month]} {year}
-              </Text>
-              <Text className="text-[10px] text-indigo-400">tap for today</Text>
-            </Pressable>
+            const key = toKey(year, month, day);
+            const s = monthReady ? summary[key] : undefined;
+            const hasActivity = (s?.study_done ?? 0) + (s?.test_done ?? 0) > 0;
+            const status = dayStatus(s, key, todayKey);
+            const isSelected = key === selected;
+            const isToday = key === todayKey;
 
-            <Pressable
-              onPress={() => changeMonth(1)}
-              className="h-9 w-9 items-center justify-center rounded-full bg-slate-800 active:bg-slate-700"
-            >
-              <Text className="text-lg text-white">›</Text>
-            </Pressable>
-          </View>
+            const baseColor =
+              status !== "none" ? STATUS_COLOR[status] : hasActivity ? C.textSecondary : "transparent";
+            const dotColor = isSelected && baseColor !== "transparent" ? C.onAccent : baseColor;
 
-          <View className="mb-1 flex-row">
-            {WEEKDAYS.map((d) => (
-              <View key={d} style={{ width: "14.2857%" }} className="items-center py-2">
-                <Text className="text-[10px] font-semibold tracking-wider text-slate-500">{d}</Text>
-              </View>
-            ))}
-          </View>
-
-          <View className="flex-row flex-wrap">
-            {cells.map((day, i) => {
-              if (day === null) {
-                return (
-                  <View key={`empty-${i}`} style={{ width: "14.2857%", aspectRatio: 0.78 }} />
-                );
-              }
-
-              const key = toKey(year, month, day);
-              const s = monthReady ? summary[key] : undefined;
-              const status = dayStatus(s, key, todayKey);
-              const isToday = key === todayKey;
-              const isSelected = key === selected;
-
-              return (
-                <View key={key} style={{ width: "14.2857%", aspectRatio: 0.78, padding: 2 }}>
-                  <Pressable
-                    onPress={() => setSelected(key)}
-                    className="flex-1 items-center rounded-xl border px-[1px] py-1"
+            return (
+              <View
+                key={key}
+                style={{ width: "14.2857%", height: 48, alignItems: "center", justifyContent: "center" }}
+              >
+                <Pressable
+                  onPress={() => selectDay(key)}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: isSelected }}
+                  style={({ pressed }) => ({
+                    width: 40,
+                    height: 40,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 4,
+                    backgroundColor: isSelected ? C.accent : pressed ? C.track : "transparent",
+                    borderColor: isSelected ? C.accent : isToday ? C.hairlineStrong : "transparent",
+                  })}
+                >
+                  <Text
                     style={{
-                      borderColor: isSelected ? "#6366f1" : "#1e293b",
-                      backgroundColor: isSelected ? "#1e293b" : "#020617",
+                      ...NUM,
+                      fontSize: 13,
+                      fontWeight: "500",
+                      color: isSelected ? C.onAccent : C.text,
                     }}
                   >
-                    <View
-                      className="h-6 w-6 items-center justify-center rounded-full"
-                      style={{ backgroundColor: isToday ? "#4f46e5" : "transparent" }}
-                    >
-                      <Text
-                        className="text-xs font-bold"
-                        style={{ color: isToday ? "#ffffff" : "#cbd5e1" }}
-                      >
-                        {day}
-                      </Text>
-                    </View>
-
-                    {s && s.study_done > 0 ? (
-                      <Text style={{ color: INDIGO, fontSize: 9, fontWeight: "700" }} numberOfLines={1}>
-                        {short(s.study_done)}
-                      </Text>
-                    ) : null}
-                    {s && s.test_done > 0 ? (
-                      <Text style={{ color: ORANGE, fontSize: 9, fontWeight: "700" }} numberOfLines={1}>
-                        {short(s.test_done)}
-                      </Text>
-                    ) : null}
-
-                    <View style={{ marginTop: "auto", paddingBottom: 2 }}>
-                      <View
-                        style={{
-                          width: 14,
-                          height: 4,
-                          borderRadius: 2,
-                          backgroundColor: STATUS_COLOR[status],
-                        }}
-                      />
-                    </View>
-                  </Pressable>
-                </View>
-              );
-            })}
-          </View>
-
-          {/* Legend */}
-          <View className="mt-3 flex-row flex-wrap justify-center gap-x-4 gap-y-1 pb-1">
-            <Text style={{ color: INDIGO, fontSize: 11 }}>📖 Study</Text>
-            <Text style={{ color: ORANGE, fontSize: 11 }}>📝 Test</Text>
-            <Text style={{ color: GREEN, fontSize: 11 }}>▬ Goals met</Text>
-            <Text style={{ color: AMBER, fontSize: 11 }}>▬ Partial</Text>
-            <Text style={{ color: RED, fontSize: 11 }}>▬ Missed</Text>
-            <Text style={{ color: MUTED, fontSize: 11 }}>▬ Planned</Text>
-          </View>
+                    {day}
+                  </Text>
+                  <StatusDot color={dotColor} hollow={status === "planned"} />
+                </Pressable>
+              </View>
+            );
+          })}
         </View>
+      </View>
 
-        {/* ================= Selected day ================= */}
-        <View className="mx-6 mt-7">
-          <Text className="text-xl font-bold text-white">{selectedLabel}</Text>
-          <Text className="mt-1 text-sm text-slate-400">
-            {selected === todayKey ? "📅 Today · " : isPast ? "🕘 Past day · " : "🗓️ Upcoming · "}
-            {statusText[selStatus]}
-          </Text>
+      {/* Selected day: by subject (done / target) */}
+      {dayReady && subjectDurations.length > 0 && (
+        <View
+          style={{
+            marginHorizontal: 24,
+            marginTop: 12,
+            paddingHorizontal: 16,
+            paddingTop: 16,
+            paddingBottom: 8,
+            borderRadius: 16,
+            borderWidth: 1,
+            borderColor: C.hairline,
+            backgroundColor: C.surface,
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginBottom: 8,
+            }}
+          >
+            <Text style={{ color: C.textSecondary, fontSize: 14 }}>By subject</Text>
+            <Text style={{ ...NUM, color: C.textMuted, fontSize: 12 }}>{shortDate(selected)}</Text>
+          </View>
+          {subjectDurations.map((item, idx) => (
+            <View
+              key={item.subject_id}
+              style={{
+                height: 44,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                borderTopWidth: idx > 0 ? 1 : 0,
+                borderTopColor: C.hairline,
+              }}
+            >
+              <View style={{ width: 4, height: 16, borderRadius: 2, backgroundColor: subjectTone(item.name) }} />
+              <Text numberOfLines={1} style={{ flex: 1, color: C.text, fontSize: 14, fontWeight: "500" }}>
+                {item.name}
+              </Text>
+              <Text style={{ ...NUM, color: C.text, fontSize: 14 }}>
+                {fmt(item.done)}
+                {item.target > 0 ? <Text style={{ color: C.textMuted }}> / {fmt(item.target)}</Text> : null}
+              </Text>
+            </View>
+          ))}
+        </View>
+      )}
 
-          {!dayReady ? (
-            <View key="loading" className="items-center py-10">
-              <Text className="text-slate-500">Loading…</Text>
+      <View style={{ height: 8 }} />
+    </View>
+  );
+
+  /* ---------- Render ---------- */
+  return (
+    <View style={{ flex: 1, backgroundColor: C.bg }}>
+      <SectionList<Row, DaySection>
+        ref={listRef}
+        sections={monthReady ? sections : []}
+        keyExtractor={(row) => row.key}
+        stickySectionHeadersEnabled={false}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+        onScrollToIndexFailed={() => {}}
+        contentContainerStyle={{ paddingBottom: floatingClearance + 72 }}
+        ListHeaderComponent={header}
+        renderSectionHeader={({ section }) => (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "baseline",
+              justifyContent: "space-between",
+              marginHorizontal: 24,
+              marginTop: 24,
+              marginBottom: 8,
+            }}
+          >
+            <Text style={H2}>{section.title}</Text>
+            <Text style={{ ...NUM, color: C.textSecondary, fontSize: 12 }}>
+              {fmt(section.total)}
+              {section.target > 0 ? (
+                <Text style={{ color: C.textMuted }}> / {fmt(section.target)} target</Text>
+              ) : null}
+            </Text>
+          </View>
+        )}
+        renderItem={({ item, index, section }) => {
+          const first = index === 0;
+          const last = index === section.data.length - 1;
+          return (
+            <View
+              style={{
+                marginHorizontal: 24,
+                borderLeftWidth: 1,
+                borderRightWidth: 1,
+                borderTopWidth: first ? 1 : 0,
+                borderBottomWidth: 1,
+                borderColor: C.hairline,
+                borderTopLeftRadius: first ? 16 : 0,
+                borderTopRightRadius: first ? 16 : 0,
+                borderBottomLeftRadius: last ? 16 : 0,
+                borderBottomRightRadius: last ? 16 : 0,
+                overflow: "hidden",
+                backgroundColor: C.surface,
+              }}
+            >
+              {item.type === "group" ? (
+                <GroupRow row={item} onDelete={handleDelete} />
+              ) : (
+                <SessionRow s={item.s} onDelete={handleDelete} />
+              )}
+            </View>
+          );
+        }}
+        ListEmptyComponent={
+          !monthReady ? (
+            <View style={{ alignItems: "center", paddingVertical: 40 }}>
+              <Text style={{ color: C.textMuted, fontSize: 14 }}>Loading</Text>
+            </View>
+          ) : filtersOn && monthSessionCount > 0 ? (
+            <View style={{ marginTop: 24 }}>
+              <EmptyState
+                title={
+                  q
+                    ? `No sessions match “${query.trim()}” in ${MONTHS[month]}`
+                    : `No ${activeSubject} sessions in ${MONTHS[month]}`
+                }
+                action="Clear filters"
+                onAction={() => {
+                  setQuery("");
+                  setSubjectFilter(null);
+                }}
+              />
             </View>
           ) : (
-            <View key="details">
-              {/* Total vs target */}
-              <View className="mt-4 rounded-2xl border border-slate-800 bg-slate-900 p-4">
-                <View className="flex-row items-center justify-between">
-                  <Text className="text-sm text-slate-300">Total for the day</Text>
-                  <Text className="text-sm font-bold text-white">
-                    {fmt(selDone)} / {selTarget > 0 ? fmt(selTarget) : "no target"}
-                  </Text>
-                </View>
-                <View className="mt-3 h-2 overflow-hidden rounded-full bg-slate-700">
-                  <View
-                    className="h-full rounded-full"
-                    style={{
-                      width: `${selTarget > 0 ? Math.min((selDone / selTarget) * 100, 100) : selDone > 0 ? 100 : 0}%`,
-                      backgroundColor: STATUS_COLOR[selStatus] === "transparent" ? GREEN : STATUS_COLOR[selStatus],
-                    }}
-                  />
-                </View>
-                <Text className="mt-2 text-xs text-slate-400">
-                  🗂️ {sel?.sessions ?? 0} {(sel?.sessions ?? 0) === 1 ? "session" : "sessions"}
-                </Text>
-              </View>
-
-              {/* Study + test cards */}
-              <View className="mt-3 flex-row gap-3">
-                <StatLine
-                  emoji="📖"
-                  label="Study"
-                  done={sel?.study_done ?? 0}
-                  target={sel?.study_target ?? 0}
-                  past={isPast}
-                />
-                <StatLine
-                  emoji="📝"
-                  label="Test"
-                  done={sel?.test_done ?? 0}
-                  target={sel?.test_target ?? 0}
-                  past={isPast}
-                />
-              </View>
-
-              {/* Per subject */}
-              <Text className="mb-3 mt-7 text-lg font-bold text-white">By subject</Text>
-              {progress.length === 0 ? (
-                <View
-                  key="no-progress"
-                  className="items-center rounded-2xl border border-dashed border-slate-800 py-8"
-                >
-                  <Text className="text-3xl">📅</Text>
-                  <Text className="mt-2 text-slate-400">Nothing planned or recorded.</Text>
-                </View>
-              ) : (
-                progress.map((p) => <SubjectProgress key={p.subject_id} row={p} past={isPast} />)
-              )}
-
-              {/* Session log */}
-              <Text className="mb-3 mt-5 text-lg font-bold text-white">Session log</Text>
-              {sessions.length === 0 ? (
-                <View
-                  key="no-sessions"
-                  className="items-center rounded-2xl border border-dashed border-slate-800 py-8"
-                >
-                  <Text className="text-3xl">⏱️</Text>
-                  <Text className="mt-2 text-slate-400">No sessions on this day.</Text>
-                </View>
-              ) : (
-                sessions.map((s) => {
-                  const isTest = s.kind === "test";
-                  return (
-                    <View
-                      key={s.id}
-                      className="mb-3 rounded-2xl border p-4"
-                      style={{
-                        borderColor: isTest ? "#7c2d12" : "#1e293b",
-                        backgroundColor: isTest ? "#1c1410" : "#0f172a",
-                      }}
-                    >
-                      <View className="flex-row items-center justify-between">
-                        <Text className="flex-1 font-semibold text-white" numberOfLines={1}>
-                          📘 {s.name}
-                        </Text>
-                        <View
-                          className="rounded-full px-3 py-1"
-                          style={{ backgroundColor: isTest ? "#431407" : "#1e1b4b" }}
-                        >
-                          <Text
-                            style={{
-                              color: isTest ? ORANGE : INDIGO,
-                              fontSize: 10,
-                              fontWeight: "700",
-                            }}
-                          >
-                            {isTest ? "TEST" : "STUDY"} · {fmt(s.duration_minutes)}
-                          </Text>
-                        </View>
-                      </View>
-
-                      <Text className="mt-2 text-xs text-slate-400">
-                        {s.started_at ? `🕒 ${timeLabel(s.started_at)} · ` : ""}
-                        {s.mode === "countdown" ? "⏳ Countdown" : "⏱️ Stopwatch"}
-                      </Text>
-
-                      {s.notes ? (
-                        <Text className="mt-3 text-sm text-slate-300">{s.notes}</Text>
-                      ) : null}
-                    </View>
-                  );
-                })
-              )}
+            <View style={{ marginTop: 24 }}>
+              <EmptyState
+                title={`No sessions in ${MONTHS[month]}`}
+                action="Start a session"
+                onAction={() => router.push("/focus")}
+              />
             </View>
-          )}
+          )
+        }
+      />
+
+      {/* Undo toast */}
+      {toastVisible && (
+        <View
+          style={{
+            position: "absolute",
+            left: 24,
+            right: 24,
+            bottom: floatingClearance + 8,
+            height: 48,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingLeft: 16,
+            paddingRight: 4,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: C.hairlineStrong,
+            backgroundColor: C.raised,
+          }}
+        >
+          <Text style={{ color: C.text, fontSize: 14 }}>Session deleted</Text>
+          <Pressable
+            onPress={undoDelete}
+            accessibilityRole="button"
+            style={({ pressed }) => ({
+              height: 40,
+              paddingHorizontal: 12,
+              borderRadius: 8,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: pressed ? C.track : "transparent",
+            })}
+          >
+            <Text style={{ color: C.accent, fontSize: 14, fontWeight: "500" }}>Undo</Text>
+          </Pressable>
         </View>
-      </ScrollView>
+      )}
     </View>
   );
 }

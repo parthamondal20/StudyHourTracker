@@ -1,5 +1,7 @@
 // src/app/(tabs)/focus.tsx
+import { ALARM_URI } from "@/assets/alarmSound";
 import SubjectProgress from "@/components/dashboard/SubjectProgress";
+import { getFloatingTabBarHeight } from "@/components/ui/FloatingTabBar";
 import { getDailyProgress, type DailyProgress } from "@/services/analyticsServices";
 import {
   deleteSession,
@@ -8,12 +10,37 @@ import {
   type Session,
 } from "@/services/sessionServices";
 import { getSubjects } from "@/services/subjectServices";
-import { getTargetsByDate } from "@/services/targetServices";
+import { getTargetsByDate, type Target } from "@/services/targetServices";
+import {
+  cancelCountdownAlarm,
+  ensureAlarmReady,
+  scheduleCountdownAlarm,
+} from "@/services/timerAlarm";
+import { setAudioModeAsync, useAudioPlayer } from "expo-audio";
 import { useFocusEffect } from "expo-router";
 import { useSQLiteContext } from "expo-sqlite";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Bell,
+  BellOff,
+  BookOpen,
+  Check,
+  ChevronDown,
+  Clock,
+  FileText,
+  Minus,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  Target as TargetIcon,
+  Timer,
+  Trash2,
+  type LucideIcon,
+} from "lucide-react-native";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Alert,
+  AppState,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
@@ -21,18 +48,62 @@ import {
   ScrollView,
   Text,
   TextInput,
+  Vibration,
   View,
+  type TextStyle,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import Svg, { Circle } from "react-native-svg";
 
 type Subject = { id: number; name: string };
 type Mode = "stopwatch" | "countdown";
+type Kind = "study" | "test";
+
+/* ---------- Theme (same palette as the other files; move to a shared module) ---------- */
+
+const C = {
+  bg: "#121211",
+  surface: "#1A1A19",
+  inset: "#0E0E0D",
+  raised: "#262624",
+  track: "#3A3936",
+  hairline: "rgba(242, 240, 235, 0.08)",
+  hairlineStrong: "rgba(242, 240, 235, 0.16)",
+  text: "#F2F0EB",
+  textSecondary: "#A6A39B",
+  textMuted: "#726F68",
+  accent: "#E5A64B",
+  onAccent: "#1A1409",
+  focus: "#8DB596", // calm hue while a session is running
+  error: "#E08A80",
+  onError: "#1F1210",
+};
+
+// Subject identity: muted, stable, keyed by name (same function as History; move to the theme).
+const SUBJECT_TONES = ["#7FA6B8", "#A99BC4", "#8DB596", "#C98F7E", "#8FB0A8", "#9FB07A"];
+const subjectTone = (name: string) => {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return SUBJECT_TONES[h % SUBJECT_TONES.length];
+};
+
+const MONO = Platform.select({ ios: "Menlo", default: "monospace" });
+const ICON = { size: 16, strokeWidth: 1.5 } as const;
+const NUM: TextStyle = { fontFamily: MONO, fontVariant: ["tabular-nums"] };
+const H2: TextStyle = { color: C.text, fontSize: 16, fontWeight: "500" };
 
 const COUNTDOWN_PRESETS = [15, 25, 45, 60];
+const MIN_CUSTOM = 1;
+const MAX_CUSTOM = 600; // 10 hours
+const VIBRATION_PATTERN = [0, 600, 300, 600, 300, 600];
+const RING_SIZE = 240;
+const RING_STROKE = 8;
 
 /* ---------- Helpers ---------- */
 
 const pad = (n: number) => String(n).padStart(2, "0");
-const toKey = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const toKey = (d: Date) =>
+  `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
 const formatClock = (totalSeconds: number) => {
   const h = Math.floor(totalSeconds / 3600);
@@ -51,45 +122,230 @@ const fmt = (minutes: number) => {
 
 const timeLabel = (iso: string | null) =>
   iso
-    ? new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })
+    ? new Date(iso).toLocaleTimeString("en-US", {
+        hour: "numeric",
+        minute: "2-digit",
+      })
     : "";
+
+/* ---------- Small pieces ---------- */
+
+function Segmented<T extends string>({
+  options,
+  value,
+  onChange,
+}: {
+  options: { key: T; label: string; Icon?: LucideIcon }[];
+  value: T;
+  onChange: (key: T) => void;
+}) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        padding: 4,
+        gap: 4,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: C.hairline,
+        backgroundColor: C.inset,
+      }}
+    >
+      {options.map(({ key, label, Icon }) => {
+        const active = value === key;
+        return (
+          <Pressable
+            key={key}
+            onPress={() => onChange(key)}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+            style={{
+              flex: 1,
+              height: 36,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 8,
+              borderRadius: 8,
+              borderWidth: 1,
+              backgroundColor: active ? C.raised : "transparent",
+              borderColor: active ? C.hairlineStrong : "transparent",
+            }}
+          >
+            {Icon && <Icon {...ICON} color={active ? C.text : C.textMuted} />}
+            <Text style={{ fontSize: 14, fontWeight: "500", color: active ? C.text : C.textMuted }}>
+              {label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+function Ring({ ratio, color, children }: { ratio: number; color: string; children: ReactNode }) {
+  const r = (RING_SIZE - RING_STROKE) / 2;
+  const c = 2 * Math.PI * r;
+  const clamped = Math.min(Math.max(ratio, 0), 1);
+  const mid = RING_SIZE / 2;
+  return (
+    <View
+      style={{
+        width: RING_SIZE,
+        height: RING_SIZE,
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <Svg width={RING_SIZE} height={RING_SIZE} style={{ position: "absolute" }}>
+        <Circle cx={mid} cy={mid} r={r} stroke={C.raised} strokeWidth={RING_STROKE} fill="none" />
+        {clamped > 0 && (
+          <Circle
+            cx={mid}
+            cy={mid}
+            r={r}
+            stroke={color}
+            strokeWidth={RING_STROKE}
+            strokeLinecap="round"
+            strokeDasharray={`${c} ${c}`}
+            strokeDashoffset={c * (1 - clamped)}
+            rotation={-90}
+            origin={`${mid}, ${mid}`}
+            fill="none"
+          />
+        )}
+      </Svg>
+      {children}
+    </View>
+  );
+}
+
+function Meta({ icon, children }: { icon: ReactNode; children: ReactNode }) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      {icon}
+      <Text style={{ ...NUM, color: C.textSecondary, fontSize: 12 }}>{children}</Text>
+    </View>
+  );
+}
+
+function Card({ children, style }: { children: ReactNode; style?: object }) {
+  return (
+    <View
+      style={{
+        padding: 16,
+        borderRadius: 16,
+        borderWidth: 1,
+        borderColor: C.hairline,
+        backgroundColor: C.surface,
+        ...style,
+      }}
+    >
+      {children}
+    </View>
+  );
+}
+
+function EmptyState({ icon, title }: { icon: ReactNode; title: string }) {
+  return (
+    <View
+      style={{
+        alignItems: "center",
+        paddingHorizontal: 24,
+        paddingVertical: 32,
+        borderRadius: 16,
+        borderWidth: 1,
+        borderColor: C.hairline,
+        backgroundColor: C.surface,
+      }}
+    >
+      <View
+        style={{
+          width: 48,
+          height: 48,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: C.hairline,
+          backgroundColor: C.inset,
+          alignItems: "center",
+          justifyContent: "center",
+        }}
+      >
+        {icon}
+      </View>
+      <Text style={{ ...H2, marginTop: 16, textAlign: "center" }}>{title}</Text>
+    </View>
+  );
+}
 
 /* ---------- Screen ---------- */
 
 export default function FocusScreen() {
   const db = useSQLiteContext();
+  const insets = useSafeAreaInsets();
+  const bottomPadding = getFloatingTabBarHeight(insets.bottom) + 24;
 
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [subjectId, setSubjectId] = useState<number | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [mode, setMode] = useState<Mode>("stopwatch");
   const [targetMinutes, setTargetMinutes] = useState(25);
+  const [isCustom, setIsCustom] = useState(false);
+  const [customText, setCustomText] = useState("30");
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
-  const [kind, setKind] = useState<"study" | "test">("study");
+  const [kind, setKind] = useState<Kind>("study");
   const [progress, setProgress] = useState<DailyProgress[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [todayTarget, setTodayTarget] = useState(0);
+  const [todayTargets, setTodayTargets] = useState<Target[]>([]);
+  const [ringing, setRinging] = useState(false);
 
   // Timestamp-based timer (accurate in the background)
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [accumulatedMs, setAccumulatedMs] = useState(0);
-  const [, setTick] = useState(0);
-  const sessionStart = useRef<string | null>(null); // ISO time of the first start
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const sessionStart = useRef<string | null>(null);
+  const alarmScheduledRef = useRef(false);
+
+  // In-app alarm sound
+  const alarmPlayer = useAudioPlayer({ uri: ALARM_URI });
 
   const isRunning = startedAt !== null;
   const subject = subjects.find((s) => s.id === subjectId) ?? null;
 
-  const elapsedMs = accumulatedMs + (startedAt ? Date.now() - startedAt : 0);
+  const elapsedMs = accumulatedMs + (startedAt ? Math.max(nowMs - startedAt, 0) : 0);
   const elapsedSec = Math.floor(elapsedMs / 1000);
-  const remainingSec = Math.max(targetMinutes * 60 - elapsedSec, 0);
+  const targetMs = targetMinutes * 60 * 1000;
+  const remainingMs = Math.max(targetMs - elapsedMs, 0);
+  const remainingSec = Math.ceil(remainingMs / 1000);
   const displaySec = mode === "stopwatch" ? elapsedSec : remainingSec;
   const hasStarted = elapsedMs > 0;
-  const isFinished = mode === "countdown" && remainingSec === 0 && hasStarted;
+  const isFinished = mode === "countdown" && elapsedMs >= targetMs && hasStarted;
 
-  const todayKey = toKey(new Date());
+  const todayTarget = todayTargets.reduce(
+    (sum, t) => sum + t.target_minutes + t.test_minutes,
+    0
+  );
   const todayStudied = sessions.reduce((sum, s) => sum + s.duration_minutes, 0);
-  const todayPct = todayTarget > 0 ? Math.min(Math.round((todayStudied / todayTarget) * 100), 100) : 0;
+  const todayPct =
+    todayTarget > 0 ? Math.min(Math.round((todayStudied / todayTarget) * 100), 100) : 0;
+
+  // Linked goal for currently selected subject & session type
+  const activeTargetRow = todayTargets.find((t) => t.subject_id === subjectId);
+  const linkedGoalMin = activeTargetRow
+    ? kind === "test"
+      ? activeTargetRow.test_minutes || activeTargetRow.target_minutes
+      : activeTargetRow.target_minutes || activeTargetRow.test_minutes
+    : 0;
+
+  const ringRatio =
+    mode === "countdown"
+      ? targetMs > 0
+        ? remainingMs / targetMs
+        : 0
+      : linkedGoalMin > 0
+        ? Math.min(elapsedSec / (linkedGoalMin * 60), 1)
+        : Math.min((elapsedSec % 3600) / 3600, 1);
 
   /* ----- Load subjects + today's sessions ----- */
 
@@ -105,7 +361,10 @@ export default function FocusScreen() {
       setSubjects(subjectRows);
       setSessions(sessionRows);
       setProgress(progressRows);
-      setTodayTarget(targetRows.reduce((sum, t) => sum + t.target_minutes + t.test_minutes, 0));
+      setTodayTargets(targetRows);
+      setSubjectId((current) =>
+        subjectRows.some((s) => s.id === current) ? current : subjectRows[0]?.id ?? null
+      );
     } catch (error) {
       console.log("Failed to load focus data:", error);
     }
@@ -117,36 +376,185 @@ export default function FocusScreen() {
     }, [reload])
   );
 
-  /* ----- Timer ----- */
+  /* ----- Alarm sound ----- */
+
+  useEffect(() => {
+    setAudioModeAsync({ playsInSilentMode: true }).catch((e) =>
+      console.log("Audio mode failed:", e)
+    );
+  }, []);
+
+  const startRinging = useCallback(() => {
+    try {
+      alarmPlayer.loop = true;
+      alarmPlayer.seekTo(0);
+      alarmPlayer.play();
+    } catch (e) {
+      console.log("Alarm sound failed:", e);
+    }
+    Vibration.vibrate(VIBRATION_PATTERN, true);
+    setRinging(true);
+  }, [alarmPlayer]);
+
+  const stopRinging = useCallback(() => {
+    try {
+      alarmPlayer.pause();
+      alarmPlayer.seekTo(0);
+    } catch {
+      // player already released
+    }
+    Vibration.cancel();
+    setRinging(false);
+  }, [alarmPlayer]);
+
+  /* ----- Timer & Completion Logic ----- */
+
+  const completeCountdownIfDue = useCallback(
+    async (currentNow: number, isForeground: boolean) => {
+      if (!isRunning || mode !== "countdown" || startedAt === null) return;
+      const totalElapsed = accumulatedMs + Math.max(currentNow - startedAt, 0);
+      if (totalElapsed < targetMs) return;
+
+      setAccumulatedMs(targetMs);
+      setStartedAt(null);
+      setNowMs(currentNow);
+      alarmScheduledRef.current = false;
+
+      if (isForeground) {
+        await cancelCountdownAlarm();
+        startRinging();
+      }
+    },
+    [accumulatedMs, isRunning, mode, startRinging, startedAt, targetMs]
+  );
 
   useEffect(() => {
     if (!isRunning) return;
-    const id = setInterval(() => setTick((t) => t + 1), 250);
+    const id = setInterval(() => {
+      const currentNow = Date.now();
+      setNowMs(currentNow);
+      if (mode === "countdown" && AppState.currentState === "active") {
+        const totalElapsed = accumulatedMs + Math.max(currentNow - (startedAt ?? currentNow), 0);
+        if (totalElapsed >= targetMs) {
+          completeCountdownIfDue(currentNow, true);
+        }
+      }
+    }, 250);
     return () => clearInterval(id);
-  }, [isRunning]);
+  }, [accumulatedMs, completeCountdownIfDue, isRunning, mode, startedAt, targetMs]);
 
   useEffect(() => {
-    if (isRunning && mode === "countdown" && remainingSec === 0) {
-      setAccumulatedMs(targetMinutes * 60 * 1000);
-      setStartedAt(null);
-    }
-  }, [isRunning, mode, remainingSec, targetMinutes]);
+    const sub = AppState.addEventListener("change", (nextState) => {
+      const currentNow = Date.now();
+      setNowMs(currentNow);
+      if (nextState === "active") {
+        completeCountdownIfDue(currentNow, true);
+      }
+    });
+    return () => sub.remove();
+  }, [completeCountdownIfDue]);
 
-  const toggle = () => {
-    if (isFinished) return;
-    if (startedAt) {
-      setAccumulatedMs(accumulatedMs + (Date.now() - startedAt));
-      setStartedAt(null);
-    } else {
-      if (!hasStarted) sessionStart.current = new Date().toISOString();
-      setStartedAt(Date.now());
-    }
+  useEffect(() => {
+    return () => {
+      Vibration.cancel();
+    };
+  }, []);
+
+  /* ----- Custom countdown time ----- */
+
+  const lockedSetup = isRunning || hasStarted;
+  const noSubjects = subjects.length === 0;
+  const pauseResumeLabel = isRunning ? "Pause" : hasStarted && !isFinished ? "Resume" : "Start focus";
+
+  const selectPreset = (min: number) => {
+    if (lockedSetup) return;
+    setIsCustom(false);
+    setTargetMinutes(min);
   };
 
-  const reset = () => {
+  const selectCustom = () => {
+    if (lockedSetup) return;
+    setIsCustom(true);
+    const n = parseInt(customText, 10);
+    if (n >= MIN_CUSTOM && n <= MAX_CUSTOM) setTargetMinutes(n);
+  };
+
+  const changeCustomText = (t: string) => {
+    const clean = t.replace(/[^0-9]/g, "").slice(0, 3);
+    setCustomText(clean);
+    const n = parseInt(clean, 10);
+    if (n >= MIN_CUSTOM && n <= MAX_CUSTOM) setTargetMinutes(n);
+  };
+
+  const adjustCustom = (delta: number) => {
+    if (lockedSetup) return;
+    const base = parseInt(customText, 10) || 0;
+    const next = Math.min(Math.max(base + delta, MIN_CUSTOM), MAX_CUSTOM);
+    setCustomText(String(next));
+    setTargetMinutes(next);
+  };
+
+  const customValue = parseInt(customText, 10);
+  const customValid = customValue >= MIN_CUSTOM && customValue <= MAX_CUSTOM;
+
+  /* ----- Controls ----- */
+
+  const toggle = async () => {
+    if (isFinished) return;
+
+    const currentNow = Date.now();
+    setNowMs(currentNow);
+
+    // Pause running timer
+    if (startedAt !== null) {
+      const updatedAccumulated = accumulatedMs + Math.max(currentNow - startedAt, 0);
+      setAccumulatedMs(updatedAccumulated);
+      setStartedAt(null);
+      alarmScheduledRef.current = false;
+      await cancelCountdownAlarm();
+      return;
+    }
+
+    // Start or resume timer
+    if (mode === "countdown") {
+      if (isCustom && !customValid) {
+        Alert.alert("Invalid time", `Enter between ${MIN_CUSTOM} and ${MAX_CUSTOM} minutes`);
+        return;
+      }
+
+      const remainingBeforeStartMs = Math.max(targetMs - accumulatedMs, 0);
+      if (remainingBeforeStartMs <= 0) return;
+
+      const allowed = await ensureAlarmReady();
+      if (!allowed) {
+        Alert.alert(
+          "Notifications are off",
+          "The alarm will still ring while the app is open. Allow notifications in Settings to hear it when the app is in the background."
+        );
+      }
+
+      try {
+        await scheduleCountdownAlarm(remainingBeforeStartMs / 1000, subject?.name);
+        alarmScheduledRef.current = true;
+      } catch (e) {
+        console.log("Failed to schedule alarm:", e);
+      }
+    }
+
+    if (!hasStarted) {
+      sessionStart.current = new Date(currentNow).toISOString();
+    }
+    setStartedAt(currentNow);
+  };
+
+  const reset = async () => {
     setStartedAt(null);
     setAccumulatedMs(0);
+    setNowMs(Date.now());
     sessionStart.current = null;
+    alarmScheduledRef.current = false;
+    stopRinging();
+    await cancelCountdownAlarm();
   };
 
   const changeMode = (next: Mode) => {
@@ -159,12 +567,12 @@ export default function FocusScreen() {
   const finishSession = async () => {
     Keyboard.dismiss();
     if (subjectId === null) {
-      Alert.alert("No subject", "Add a subject on the Home tab first.");
+      Alert.alert("No subject", "Add a subject on the Subjects tab first");
       return;
     }
     const minutes = Math.round(elapsedSec / 60);
     if (minutes < 1) {
-      Alert.alert("Too short", "Study for at least 30 seconds before saving a session.");
+      Alert.alert("Too short", "Study for at least 30 seconds before saving a session");
       return;
     }
     if (saving) return;
@@ -180,12 +588,12 @@ export default function FocusScreen() {
         notes,
         startedAt: sessionStart.current,
       });
-      reset();
+      await reset();
       setNotes("");
       await reload();
     } catch (error) {
       console.log("Failed to save session:", error);
-      Alert.alert("Error", "Could not save the session. Please try again.");
+      Alert.alert("Couldn't save", "The session was not saved. Try again.");
     } finally {
       setSaving(false);
     }
@@ -209,323 +617,703 @@ export default function FocusScreen() {
     ]);
   };
 
-  const badgeText = isFinished
-    ? "SESSION COMPLETE"
-    : mode === "stopwatch"
-      ? "OPEN FOCUS STOPWATCH"
-      : `FOCUS COUNTDOWN · ${targetMinutes} MIN`;
+  /* ----- Derived display ----- */
 
-  const startLabel = isRunning ? "Pause" : hasStarted && !isFinished ? "Resume" : "Start Studying";
-  const lockedSetup = isRunning || hasStarted;
-  const noSubjects = subjects.length === 0;
+  const ringColor = isFinished ? C.accent : isRunning ? C.focus : C.textMuted;
+  const KindIcon = kind === "test" ? FileText : BookOpen;
+  const loggedMinutes = Math.round(elapsedSec / 60);
+  const progressLabel =
+    todayTarget > 0 ? `${fmt(todayStudied)} / ${fmt(todayTarget)} goal` : `${fmt(todayStudied)} today`;
 
-  // Dynamic colors live in style so the className never changes shape
-  const startBg = isFinished ? "#334155" : isRunning ? "#f59e0b" : "#4f46e5";
+  const stepper = (pressed: boolean) => ({
+    width: 48,
+    height: 48,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: C.hairline,
+    backgroundColor: pressed ? C.track : C.inset,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+  });
+
+  const resetHold = (
+    <Pressable
+      onLongPress={reset}
+      delayLongPress={800}
+      accessibilityRole="button"
+      accessibilityLabel="Reset timer"
+      accessibilityHint="Press and hold to reset"
+      style={({ pressed }) => ({
+        height: 40,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 8,
+        borderRadius: 10,
+        backgroundColor: pressed ? C.raised : "transparent",
+      })}
+    >
+      <RotateCcw {...ICON} color={C.textMuted} />
+      <Text style={{ color: C.textMuted, fontSize: 14, fontWeight: "500" }}>Hold to reset</Text>
+    </Pressable>
+  );
 
   return (
     <KeyboardAvoidingView
-      className="flex-1 bg-slate-950"
+      style={{ flex: 1, backgroundColor: C.bg }}
       behavior={Platform.OS === "ios" ? "padding" : undefined}
     >
       <ScrollView
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={{ paddingBottom: 130 }}
+        contentContainerStyle={{ paddingBottom: bottomPadding }}
       >
-        {/* Header */}
-        <View className="px-6 pb-4 pt-16">
-          <Text className="text-3xl font-bold text-white">Focus & Timer</Text>
-          <Text className="mt-1 text-slate-400">Pick a subject and start a session.</Text>
-        </View>
+        <View
+          style={{
+            width: "100%",
+            maxWidth: 480,
+            alignSelf: "center",
+            paddingHorizontal: 24,
+            paddingTop: 56,
+          }}
+        >
+          {/* Top bar: subject tag and today's progress */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Pressable
+              onPress={() => !lockedSetup && !noSubjects && setPickerOpen((o) => !o)}
+              accessibilityRole="button"
+              accessibilityLabel={subject ? `Subject ${subject.name}` : "No subject selected"}
+              accessibilityState={{ expanded: pickerOpen, disabled: lockedSetup || noSubjects }}
+              style={({ pressed }) => ({
+                flexShrink: 1,
+                height: 36,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                paddingHorizontal: 12,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: C.hairline,
+                backgroundColor: pressed ? C.track : C.surface,
+              })}
+            >
+              {subject && (
+                <View
+                  style={{
+                    width: 8,
+                    height: 8,
+                    borderRadius: 4,
+                    backgroundColor: subjectTone(subject.name),
+                  }}
+                />
+              )}
+              <Text
+                numberOfLines={1}
+                style={{ flexShrink: 1, color: C.text, fontSize: 14, fontWeight: "500" }}
+              >
+                {subject ? subject.name : "No subject"}
+              </Text>
+              {!lockedSetup && !noSubjects && <ChevronDown {...ICON} color={C.textMuted} />}
+            </Pressable>
 
-        <View className="mx-4 rounded-3xl border border-slate-800 bg-slate-900 p-5">
-          {/* Subject */}
-          <Text className="text-xs font-bold tracking-widest text-slate-400">SELECT SUBJECT</Text>
+            <View style={{ flex: 1 }} />
 
-          <Pressable
-            onPress={() => !lockedSetup && !noSubjects && setPickerOpen((o) => !o)}
-            className="mt-2 flex-row items-center justify-between rounded-xl border border-slate-700 bg-slate-950 px-4 py-4"
-            style={{ opacity: lockedSetup ? 0.5 : 1 }}
-          >
-            <Text className="flex-1 font-medium text-white" numberOfLines={1}>
-              {subject ? `📘 ${subject.name}` : "No subjects yet. Add one on Home."}
-            </Text>
-            <Text className="text-slate-400">{pickerOpen ? "▲" : "▼"}</Text>
-          </Pressable>
+            <View
+              style={{
+                flexShrink: 0,
+                height: 36,
+                justifyContent: "center",
+                paddingHorizontal: 12,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: C.hairline,
+                backgroundColor: C.surface,
+              }}
+            >
+              <Text style={{ ...NUM, color: C.textSecondary, fontSize: 12 }}>{progressLabel}</Text>
+            </View>
+          </View>
 
-          {pickerOpen && (
+          {/* Subject picker */}
+          {pickerOpen && !lockedSetup && (
             <View
               key="picker"
-              className="mt-2 overflow-hidden rounded-xl border border-slate-700 bg-slate-950"
+              style={{
+                marginTop: 8,
+                overflow: "hidden",
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: C.hairline,
+                backgroundColor: C.surface,
+              }}
             >
-              {subjects.map((s, i) => (
-                <Pressable
-                  key={s.id}
-                  onPress={() => {
-                    setSubjectId(s.id);
-                    setPickerOpen(false);
-                  }}
-                  className="flex-row items-center px-4 py-3"
-                  style={{ borderTopWidth: i > 0 ? 1 : 0, borderTopColor: "#1e293b" }}
-                >
-                  <Text
-                    className="flex-1 text-slate-200"
-                    style={{ fontWeight: s.id === subjectId ? "700" : "400" }}
+              {subjects.map((s, i) => {
+                const active = s.id === subjectId;
+                return (
+                  <Pressable
+                    key={s.id}
+                    onPress={() => {
+                      setSubjectId(s.id);
+                      setPickerOpen(false);
+                    }}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                    style={({ pressed }) => ({
+                      height: 44,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 8,
+                      paddingHorizontal: 12,
+                      borderTopWidth: i > 0 ? 1 : 0,
+                      borderTopColor: C.hairline,
+                      backgroundColor: pressed || active ? C.raised : "transparent",
+                    })}
                   >
-                    {s.name}
-                  </Text>
-                  {s.id === subjectId && <Text className="text-indigo-400">✓</Text>}
-                </Pressable>
-              ))}
+                    <View
+                      style={{
+                        width: 8,
+                        height: 8,
+                        borderRadius: 4,
+                        backgroundColor: subjectTone(s.name),
+                      }}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        flex: 1,
+                        color: active ? C.text : C.textSecondary,
+                        fontSize: 14,
+                        fontWeight: "500",
+                      }}
+                    >
+                      {s.name}
+                    </Text>
+                    {active && <Check {...ICON} color={C.text} />}
+                  </Pressable>
+                );
+              })}
             </View>
           )}
 
-          <Text className="mt-6 text-xs font-bold tracking-widest text-slate-400">SESSION TYPE</Text>
-          <View
-            className="mt-2 flex-row rounded-xl bg-slate-950 p-1"
-            style={{ opacity: lockedSetup ? 0.5 : 1 }}
-          >
-            {(
-              [
-                { key: "study", label: "📖 Study" },
-                { key: "test", label: "📝 Test" },
-              ] as const
-            ).map((opt) => (
-              <Pressable
-                key={opt.key}
-                onPress={() => !lockedSetup && setKind(opt.key)}
-                className="flex-1 items-center rounded-lg py-3"
-                style={{ backgroundColor: kind === opt.key ? "#4f46e5" : "transparent" }}
-              >
-                <Text
-                  className="text-sm font-semibold"
-                  style={{ color: kind === opt.key ? "#ffffff" : "#94a3b8" }}
-                >
-                  {opt.label}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
+          {/* Setup: hidden while a session is active */}
+          {!lockedSetup && (
+            <View key="setup" style={{ marginTop: 24, gap: 12 }}>
+              <Segmented<Mode>
+                value={mode}
+                onChange={changeMode}
+                options={[
+                  { key: "stopwatch", label: "Stopwatch", Icon: Clock },
+                  { key: "countdown", label: "Countdown", Icon: Timer },
+                ]}
+              />
 
+              {mode === "countdown" && (
+                <View key="countdown-setup" style={{ gap: 12 }}>
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    {COUNTDOWN_PRESETS.map((min) => {
+                      const selected = !isCustom && targetMinutes === min;
+                      return (
+                        <Pressable
+                          key={min}
+                          onPress={() => selectPreset(min)}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected }}
+                          style={({ pressed }) => ({
+                            flex: 1,
+                            height: 36,
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            borderColor: selected ? C.accent : C.hairline,
+                            backgroundColor: selected ? C.accent : pressed ? C.track : C.inset,
+                          })}
+                        >
+                          <Text
+                            style={{
+                              ...NUM,
+                              fontSize: 13,
+                              fontWeight: "500",
+                              color: selected ? C.onAccent : C.text,
+                            }}
+                          >
+                            {min}m
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
 
-          {/* Timer style */}
-          <Text className="mt-6 text-xs font-bold tracking-widest text-slate-400">TIMER STYLE</Text>
-          <View
-            className="mt-2 flex-row rounded-xl bg-slate-950 p-1"
-            style={{ opacity: lockedSetup ? 0.5 : 1 }}
-          >
-            {(
-              [
-                { key: "stopwatch", label: "Stopwatch" },
-                { key: "countdown", label: "Countdown" },
-              ] as const
-            ).map((opt) => (
-              <Pressable
-                key={opt.key}
-                onPress={() => changeMode(opt.key)}
-                className="flex-1 items-center rounded-lg py-3"
-                style={{ backgroundColor: mode === opt.key ? "#4f46e5" : "transparent" }}
-              >
-                <Text
-                  className="text-sm font-semibold"
-                  style={{ color: mode === opt.key ? "#ffffff" : "#94a3b8" }}
-                >
-                  {opt.label}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
+                    <Pressable
+                      onPress={selectCustom}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: isCustom }}
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        height: 36,
+                        borderRadius: 10,
+                        borderWidth: 1,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        borderColor: isCustom ? C.accent : C.hairline,
+                        backgroundColor: isCustom ? C.accent : pressed ? C.track : C.inset,
+                      })}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 13,
+                          fontWeight: "500",
+                          color: isCustom ? C.onAccent : C.text,
+                        }}
+                      >
+                        Custom
+                      </Text>
+                    </Pressable>
+                  </View>
 
-          {mode === "countdown" && (
-            <View
-              key="presets"
-              className="mt-3 flex-row gap-2"
-              style={{ opacity: lockedSetup ? 0.5 : 1 }}
-            >
-              {COUNTDOWN_PRESETS.map((min) => (
-                <Pressable
-                  key={min}
-                  onPress={() => !lockedSetup && setTargetMinutes(min)}
-                  className="flex-1 items-center rounded-lg border py-2"
-                  style={{
-                    borderColor: targetMinutes === min ? "#6366f1" : "#334155",
-                    backgroundColor: targetMinutes === min ? "#1e293b" : "transparent",
-                  }}
-                >
-                  <Text
-                    className="text-sm font-semibold"
-                    style={{ color: targetMinutes === min ? "#a5b4fc" : "#94a3b8" }}
-                  >
-                    {min}m
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-          )}
+                  {isCustom && (
+                    <View key="custom-input">
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                        <Pressable
+                          onPress={() => adjustCustom(-5)}
+                          accessibilityRole="button"
+                          accessibilityLabel="Decrease by 5 minutes"
+                          style={({ pressed }) => stepper(pressed)}
+                        >
+                          <Minus {...ICON} color={C.textSecondary} />
+                        </Pressable>
 
-          <View className="my-6 h-px bg-slate-800" />
+                        <View
+                          style={{
+                            flex: 1,
+                            height: 48,
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            gap: 8,
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            borderColor: customValid ? C.hairline : C.error,
+                            backgroundColor: C.inset,
+                          }}
+                        >
+                          <TextInput
+                            value={customText}
+                            onChangeText={changeCustomText}
+                            keyboardType="number-pad"
+                            maxLength={3}
+                            selectTextOnFocus
+                            selectionColor={C.accent}
+                            placeholder="0"
+                            placeholderTextColor={C.textMuted}
+                            accessibilityLabel="Countdown minutes"
+                            style={{
+                              ...NUM,
+                              minWidth: 64,
+                              height: 48,
+                              fontSize: 24,
+                              fontWeight: "500",
+                              color: C.text,
+                              textAlign: "center",
+                              textAlignVertical: "center",
+                              paddingVertical: 0,
+                              includeFontPadding: false,
+                            }}
+                          />
+                          <Text style={{ color: C.textMuted, fontSize: 14 }}>min</Text>
+                        </View>
 
-          {/* Timer */}
-          <View className="items-center">
-            <View className="rounded-full bg-slate-800 px-4 py-2">
-              <Text className="text-xs font-bold tracking-widest text-indigo-300">{badgeText}</Text>
-            </View>
+                        <Pressable
+                          onPress={() => adjustCustom(5)}
+                          accessibilityRole="button"
+                          accessibilityLabel="Increase by 5 minutes"
+                          style={({ pressed }) => stepper(pressed)}
+                        >
+                          <Plus {...ICON} color={C.textSecondary} />
+                        </Pressable>
+                      </View>
 
-            <Text
-              className="mt-6 font-extrabold text-white"
-              style={{ fontSize: 76, lineHeight: 88, fontVariant: ["tabular-nums"] }}
-              adjustsFontSizeToFit
-              numberOfLines={1}
-            >
-              {formatClock(displaySec)}
-            </Text>
-
-            <View className="mt-8 w-full flex-row gap-3">
-              <Pressable
-                onPress={toggle}
-                disabled={isFinished || noSubjects}
-                className="flex-1 flex-row items-center justify-center rounded-2xl py-4 active:opacity-80 will-change-pressable"
-                style={{ backgroundColor: startBg, opacity: noSubjects ? 0.5 : 1 }}
-              >
-                <Text className="mr-2 text-lg text-white">{isRunning ? "⏸" : "▶"}</Text>
-                <Text className="text-base font-bold text-white">{startLabel}</Text>
-              </Pressable>
-
-              <Pressable
-                onPress={reset}
-                className="flex-row items-center justify-center rounded-2xl border border-slate-700 px-6 py-4 active:opacity-80 will-change-pressable"
-              >
-                <Text className="mr-2 text-lg text-slate-300">↻</Text>
-                <Text className="text-base font-semibold text-slate-200">Reset</Text>
-              </Pressable>
-            </View>
-          </View>
-
-          <View className="my-6 h-px bg-slate-800" />
-
-          {/* Notes + save */}
-          <Text className="text-lg font-bold text-white">Session Notes & Completion</Text>
-          <Text className="mt-3 text-sm text-slate-400">What did you cover in this session?</Text>
-
-          <TextInput
-            value={notes}
-            onChangeText={setNotes}
-            placeholder="e.g. Read chapters 4-6 and summarized key formulas"
-            placeholderTextColor="#475569"
-            multiline
-            textAlignVertical="top"
-            className="mt-2 rounded-xl border border-slate-700 bg-slate-950 p-4 text-white"
-            style={{ minHeight: 110 }}
-          />
-
-          <Pressable
-            onPress={finishSession}
-            disabled={saving || noSubjects}
-            className="mt-4 items-center rounded-2xl bg-emerald-500 py-4 active:bg-emerald-600 will-change-pressable"
-            style={{ opacity: saving || noSubjects ? 0.5 : 1 }}
-          >
-            <Text className="text-base font-bold text-white">
-              {saving ? "Saving…" : "💾 Finish & Save Session"}
-            </Text>
-          </Pressable>
-        </View>
-
-        {/* ================= Today's sessions ================= */}
-        <View className="mx-6 mt-8">
-          <View className="mb-4 flex-row items-center justify-between">
-            <Text className="text-xl font-bold text-white">Today's sessions</Text>
-            <Text className="text-sm text-slate-400">
-              {sessions.length} {sessions.length === 1 ? "session" : "sessions"}
-            </Text>
-          </View>
-
-          {/* Daily summary */}
-          <View className="mb-4 rounded-3xl bg-indigo-600 p-5">
-            <Text className="text-sm text-indigo-100">Studied today</Text>
-            <Text className="mt-1 text-4xl font-bold text-white">{fmt(todayStudied)}</Text>
-
-            {todayTarget > 0 ? (
-              <View key="with-target">
-                <View className="mt-4 h-3 overflow-hidden rounded-full bg-indigo-400">
-                  <View
-                    className="h-full rounded-full bg-white"
-                    style={{ width: `${todayPct}%` }}
-                  />
+                      <Text
+                        style={{
+                          marginTop: 8,
+                          textAlign: "center",
+                          fontSize: 12,
+                          color: customValid ? C.textSecondary : C.error,
+                        }}
+                      >
+                        {customValid
+                          ? `${fmt(customValue)} countdown`
+                          : `Enter ${MIN_CUSTOM}–${MAX_CUSTOM} minutes`}
+                      </Text>
+                    </View>
+                  )}
                 </View>
-                <Text className="mt-2 text-xs text-indigo-100">
-                  {todayStudied >= todayTarget
-                    ? `✅ Goal reached · target ${fmt(todayTarget)}`
-                    : `🎯 ${fmt(todayTarget - todayStudied)} left to reach ${fmt(todayTarget)}`}
-                </Text>
-              </View>
-            ) : (
-              <Text key="no-target" className="mt-3 text-xs text-indigo-100">
-                No target set for today. Add one on the Targets tab.
+              )}
+
+              <Segmented<Kind>
+                value={kind}
+                onChange={setKind}
+                options={[
+                  { key: "study", label: "Study", Icon: BookOpen },
+                  { key: "test", label: "Test", Icon: FileText },
+                ]}
+              />
+            </View>
+          )}
+
+          {/* Timer dial */}
+          <View style={{ alignItems: "center", marginTop: 24 }}>
+            <Ring ratio={ringRatio} color={ringColor}>
+              <KindIcon {...ICON} color={C.textMuted} />
+              <Text
+                adjustsFontSizeToFit
+                numberOfLines={1}
+                style={{
+                  ...NUM,
+                  width: 176,
+                  marginTop: 8,
+                  color: C.text,
+                  fontSize: 56,
+                  lineHeight: 64,
+                  fontWeight: "500",
+                  textAlign: "center",
+                }}
+              >
+                {formatClock(displaySec)}
               </Text>
+              <Text style={{ ...NUM, marginTop: 4, color: C.textMuted, fontSize: 12 }}>
+                {isFinished
+                  ? "Timer complete"
+                  : mode === "countdown"
+                    ? `${fmt(targetMinutes)} countdown`
+                    : `${fmt(Math.floor(elapsedSec / 60))} elapsed`}
+              </Text>
+            </Ring>
+
+            {(linkedGoalMin > 0 || (mode === "countdown" && !isFinished)) && (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 16, marginTop: 16 }}>
+                {linkedGoalMin > 0 && (
+                  <Meta icon={<TargetIcon {...ICON} color={C.textMuted} />}>
+                    {fmt(linkedGoalMin)} goal
+                  </Meta>
+                )}
+                {mode === "countdown" && !isFinished && (
+                  <Meta icon={<Bell {...ICON} color={C.textMuted} />}>Alarm on</Meta>
+                )}
+              </View>
             )}
           </View>
 
+          {/* Task intent (saved as the session note) */}
+          <TextInput
+            value={notes}
+            onChangeText={setNotes}
+            placeholder="What are you focusing on?"
+            placeholderTextColor={C.textMuted}
+            selectionColor={C.accent}
+            multiline
+            textAlignVertical="top"
+            accessibilityLabel="Session notes"
+            style={{
+              marginTop: 24,
+              minHeight: 48,
+              maxHeight: 96,
+              paddingHorizontal: 12,
+              paddingVertical: 14,
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: C.hairline,
+              backgroundColor: C.inset,
+              color: C.text,
+              fontSize: 14,
+              lineHeight: 20,
+            }}
+          />
 
-          {/* Per-subject study/test progress */}
-          <Text className="mb-3 text-lg font-bold text-white">By subject</Text>
-          {progress.length === 0 ? (
-            <View
-              key="no-progress"
-              className="mb-4 items-center rounded-2xl border border-dashed border-slate-800 py-6"
+          {/* Stop alarm, only while ringing */}
+          {ringing ? (
+            <Pressable
+              key="stop-alarm"
+              onPress={stopRinging}
+              accessibilityRole="button"
+              style={({ pressed }) => ({
+                height: 56,
+                marginTop: 16,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 8,
+                borderRadius: 12,
+                backgroundColor: C.error,
+                opacity: pressed ? 0.85 : 1,
+              })}
             >
-              <Text className="text-slate-400">Set targets or save a session to see progress.</Text>
+              <BellOff {...ICON} color={C.onError} />
+              <Text style={{ color: C.onError, fontSize: 15, fontWeight: "500" }}>Stop alarm</Text>
+            </Pressable>
+          ) : null}
+
+          {/* Controls */}
+          {isFinished ? (
+            <View key="complete" style={{ marginTop: 16, gap: 8 }}>
+              <Card>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+                  <View
+                    style={{
+                      width: 40,
+                      height: 40,
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: C.hairline,
+                      backgroundColor: C.inset,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Check {...ICON} color={C.accent} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={H2}>Timer complete</Text>
+                    <Text numberOfLines={1} style={{ ...NUM, color: C.textSecondary, fontSize: 12, marginTop: 4 }}>
+                      +{fmt(loggedMinutes)}
+                      {subject ? ` for ${subject.name}` : ""}
+                    </Text>
+                  </View>
+                </View>
+              </Card>
+
+              <Pressable
+                onPress={finishSession}
+                disabled={saving || noSubjects}
+                accessibilityRole="button"
+                style={({ pressed }) => ({
+                  height: 56,
+                  borderRadius: 12,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: C.accent,
+                  opacity: saving || noSubjects ? 0.5 : pressed ? 0.85 : 1,
+                })}
+              >
+                <Text style={{ color: C.onAccent, fontSize: 15, fontWeight: "500" }}>
+                  {saving ? "Saving" : "Save session"}
+                </Text>
+              </Pressable>
+              {resetHold}
             </View>
           ) : (
-            progress.map((p) => <SubjectProgress key={p.subject_id} row={p} />)
+            <View key="controls" style={{ marginTop: 16, gap: 8 }}>
+              <View style={{ flexDirection: "row", gap: 12 }}>
+                <Pressable
+                  onPress={toggle}
+                  disabled={noSubjects}
+                  accessibilityRole="button"
+                  style={({ pressed }) => ({
+                    flex: 1,
+                    height: 56,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 8,
+                    borderRadius: 12,
+                    backgroundColor: C.accent,
+                    opacity: noSubjects ? 0.45 : pressed ? 0.85 : 1,
+                  })}
+                >
+                  {isRunning ? (
+                    <Pause {...ICON} color={C.onAccent} />
+                  ) : (
+                    <Play {...ICON} color={C.onAccent} />
+                  )}
+                  <Text style={{ color: C.onAccent, fontSize: 15, fontWeight: "500" }}>
+                    {pauseResumeLabel}
+                  </Text>
+                </Pressable>
+
+                {hasStarted && (
+                  <Pressable
+                    onPress={finishSession}
+                    disabled={saving || noSubjects}
+                    accessibilityRole="button"
+                    style={({ pressed }) => ({
+                      flex: 1,
+                      height: 56,
+                      borderRadius: 12,
+                      borderWidth: 1,
+                      borderColor: C.hairline,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: pressed ? C.track : C.surface,
+                      opacity: saving || noSubjects ? 0.5 : 1,
+                    })}
+                  >
+                    <Text style={{ color: C.text, fontSize: 15, fontWeight: "500" }}>
+                      {saving ? "Saving" : "End session"}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+
+              {hasStarted && resetHold}
+            </View>
           )}
 
-          <Text className="mb-3 mt-3 text-lg font-bold text-white">Session log</Text>
-
-          {/* List */}
-          {sessions.length === 0 ? (
-            <View
-              key="no-sessions"
-              className="items-center rounded-2xl border border-dashed border-slate-800 py-10"
-            >
-              <Text className="text-3xl">⏱️</Text>
-              <Text className="mt-2 text-slate-400">No sessions saved today.</Text>
-            </View>
-          ) : (
-            sessions.map((s) => (
+          {/* ================= TODAY: hidden while a session is active ================= */}
+          {!lockedSetup && (
+            <View key="today" style={{ marginTop: 32 }}>
               <View
-                key={s.id}
-                className="mb-3 rounded-2xl border border-slate-800 bg-slate-900 p-4"
+                style={{
+                  flexDirection: "row",
+                  alignItems: "baseline",
+                  justifyContent: "space-between",
+                  marginBottom: 12,
+                }}
               >
-                <View className="flex-row items-center">
-                  <View className="h-11 w-11 items-center justify-center rounded-xl bg-slate-800">
-                    <Text className="text-xl">{s.mode === "countdown" ? "⏳" : "⏱️"}</Text>
-                  </View>
-
-                  <View className="ml-3 flex-1">
-                    <Text className="font-semibold text-white" numberOfLines={1}>
-                      {s.name}
-                    </Text>
-                    <Text className="mt-1 text-xs text-slate-400">
-                      {s.kind === "test" ? "📝 Test" : "📖 Study"}
-                      {s.started_at ? ` · ${timeLabel(s.started_at)}` : ""}
-                      {` · ${s.mode === "countdown" ? "Countdown" : "Stopwatch"}`}
-                    </Text>
-                  </View>
-
-                  <Text className="mr-1 font-bold text-emerald-400">
-                    {fmt(s.duration_minutes)}
-                  </Text>
-
-                  <Pressable onPress={() => handleDelete(s)} hitSlop={8} className="p-2">
-                    <Text className="text-lg">🗑️</Text>
-                  </Pressable>
-                </View>
-
-                {s.notes ? (
-                  <Text className="mt-3 text-sm text-slate-300">{s.notes}</Text>
-                ) : null}
+                <Text style={H2}>Today</Text>
+                <Text style={{ ...NUM, color: C.textMuted, fontSize: 12 }}>
+                  {sessions.length} {sessions.length === 1 ? "session" : "sessions"}
+                </Text>
               </View>
-            ))
+
+              <Card style={{ padding: 20 }}>
+                <Text style={{ color: C.textSecondary, fontSize: 12 }}>Studied today</Text>
+                <Text style={{ ...NUM, color: C.text, fontSize: 32, fontWeight: "500", marginTop: 8 }}>
+                  {fmt(todayStudied)}
+                </Text>
+
+                {todayTarget > 0 ? (
+                  <View key="with-target">
+                    <View
+                      style={{
+                        height: 8,
+                        borderRadius: 4,
+                        marginTop: 16,
+                        overflow: "hidden",
+                        backgroundColor: C.inset,
+                      }}
+                    >
+                      <View
+                        style={{
+                          height: 8,
+                          borderRadius: 4,
+                          width: `${todayPct}%`,
+                          backgroundColor: C.accent,
+                        }}
+                      />
+                    </View>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 12 }}>
+                      {todayStudied >= todayTarget ? (
+                        <Check {...ICON} color={C.textMuted} />
+                      ) : (
+                        <TargetIcon {...ICON} color={C.textMuted} />
+                      )}
+                      <Text style={{ color: C.textSecondary, fontSize: 13 }}>
+                        {todayStudied >= todayTarget
+                          ? `Goal reached · target ${fmt(todayTarget)}`
+                          : `${fmt(todayTarget - todayStudied)} left to reach ${fmt(todayTarget)}`}
+                      </Text>
+                    </View>
+                  </View>
+                ) : (
+                  <Text key="no-target" style={{ color: C.textSecondary, fontSize: 13, marginTop: 12 }}>
+                    No target set for today. Add one on the Goals tab
+                  </Text>
+                )}
+              </Card>
+
+              <Text style={{ ...H2, marginTop: 24, marginBottom: 12 }}>By subject</Text>
+              {progress.length === 0 ? (
+                <View key="no-progress">
+                  <EmptyState
+                    icon={<TargetIcon size={20} strokeWidth={1.5} color={C.textSecondary} />}
+                    title="Set targets or save a session to see progress"
+                  />
+                </View>
+              ) : (
+                <View>
+                  {progress.map((p) => (
+                    <SubjectProgress key={p.subject_id} row={p} />
+                  ))}
+                </View>
+              )}
+
+              <Text style={{ ...H2, marginTop: 24, marginBottom: 12 }}>Session log</Text>
+              {sessions.length === 0 ? (
+                <View key="no-sessions">
+                  <EmptyState
+                    icon={<Clock size={20} strokeWidth={1.5} color={C.textSecondary} />}
+                    title="No sessions saved today"
+                  />
+                </View>
+              ) : (
+                sessions.map((s) => {
+                  const RowKindIcon = s.kind === "test" ? FileText : BookOpen;
+                  const ModeIcon = s.mode === "countdown" ? Timer : Clock;
+                  return (
+                    <Card key={s.id} style={{ marginBottom: 12 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+                        <View
+                          style={{
+                            width: 4,
+                            alignSelf: "stretch",
+                            borderRadius: 2,
+                            backgroundColor: subjectTone(s.name),
+                          }}
+                        />
+                        <View style={{ flex: 1 }}>
+                          <Text
+                            numberOfLines={1}
+                            style={{ color: C.text, fontSize: 15, fontWeight: "500" }}
+                          >
+                            {s.name}
+                          </Text>
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 4 }}>
+                            <RowKindIcon {...ICON} color={C.textMuted} />
+                            <ModeIcon {...ICON} color={C.textMuted} />
+                            <Text
+                              numberOfLines={1}
+                              style={{ ...NUM, flexShrink: 1, color: C.textSecondary, fontSize: 12 }}
+                            >
+                              {s.kind === "test" ? "Test" : "Study"}
+                              {s.started_at ? ` · ${timeLabel(s.started_at)}` : ""}
+                            </Text>
+                          </View>
+                        </View>
+
+                        <Text style={{ ...NUM, color: C.text, fontSize: 14, fontWeight: "500" }}>
+                          {fmt(s.duration_minutes)}
+                        </Text>
+
+                        <Pressable
+                          onPress={() => handleDelete(s)}
+                          hitSlop={4}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Delete ${s.name} session`}
+                          style={({ pressed }) => ({
+                            width: 40,
+                            height: 40,
+                            borderRadius: 10,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            backgroundColor: pressed ? C.track : "transparent",
+                          })}
+                        >
+                          <Trash2 {...ICON} color={C.textMuted} />
+                        </Pressable>
+                      </View>
+
+                      {s.notes ? (
+                        <Text
+                          numberOfLines={2}
+                          style={{ color: C.textSecondary, fontSize: 13, lineHeight: 20, marginTop: 12 }}
+                        >
+                          {s.notes}
+                        </Text>
+                      ) : null}
+                    </Card>
+                  );
+                })
+              )}
+            </View>
           )}
         </View>
       </ScrollView>
