@@ -11,8 +11,12 @@
       "channel": "preview"
     },
     "production": {
+      "distribution": "internal",
       "autoIncrement": true,
-      "channel": "production"
+      "channel": "production",
+      "android": {
+        "buildType": "apk"
+      }
     }
   }
 }

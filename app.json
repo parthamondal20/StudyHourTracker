@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "Monograph",
-    "slug": "Monograph",
+    "slug": "StudyHourTracker",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/monograph.png",
@@ -53,7 +53,8 @@
       "expo-asset",
       "expo-font",
       "expo-sqlite",
-      "expo-audio"
+      "expo-audio",
+      "expo-status-bar"
     ],
     "experiments": {
       "typedRoutes": true,
