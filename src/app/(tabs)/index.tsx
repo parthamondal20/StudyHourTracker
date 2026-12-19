@@ -21,6 +21,7 @@ import {
   deleteSubject,
   getSubjects,
 } from "@/services/subjectServices";
+import { resetTimerIfSubject } from "@/services/timerService";
 
 interface Subject {
   id: number;
@@ -118,6 +119,7 @@ export default function HomeScreen() {
         style: "destructive",
         onPress: async () => {
           try {
+            await resetTimerIfSubject(id);
             await deleteSubject(db, id);
             await loadSubjects();
           } catch (error) {
@@ -369,7 +371,13 @@ export default function HomeScreen() {
             </View>
           }
           renderItem={({ item, index }) => (
-            <View
+            <TouchableOpacity
+              activeOpacity={0.7}
+              onPress={() =>
+                router.push({ pathname: "/subject/[id]", params: { id: String(item.id) } })
+              }
+              accessibilityRole="button"
+              accessibilityLabel={`Open ${item.name}`}
               style={{
                 height: 56,
                 backgroundColor: C.surface,
@@ -417,7 +425,7 @@ export default function HomeScreen() {
               >
                 <Trash2 {...ICON} color={C.textMuted} />
               </TouchableOpacity>
-            </View>
+            </TouchableOpacity>
           )}
         />
       </View>

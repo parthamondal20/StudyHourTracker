@@ -6,13 +6,14 @@ async function hasColumn(db: SQLiteDatabase, table: string, column: string) {
   return cols.some((c) => c.name === column);
 }
 
-
 export async function dropAllTables(db: SQLiteDatabase) {
   // Children first, then parents, so foreign keys never block a drop
   await db.execAsync(`
+    DROP TABLE IF EXISTS active_timer;
     DROP TABLE IF EXISTS study_sessions;
     DROP TABLE IF EXISTS daily_targets;
     DROP TABLE IF EXISTS subjects;
+    DROP TABLE IF EXISTS settings;
   `);
   console.log("all tables dropped");
 }
@@ -48,6 +49,30 @@ export async function createTables(db: SQLiteDatabase) {
         started_at TEXT,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
+      );
+
+      -- The ONE timer that is running / paused / just completed right now.
+      -- Single row (id = 1). Saved sessions still live in study_sessions, so
+      -- calendar, statistics and targets keep working unchanged.
+      CREATE TABLE IF NOT EXISTS active_timer (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        subject_id INTEGER NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'study',
+        mode TEXT NOT NULL DEFAULT 'stopwatch',
+        status TEXT NOT NULL CHECK (status IN ('running','paused','completed')),
+        started_at INTEGER NOT NULL,          -- first start, epoch ms
+        segment_started_at INTEGER,           -- last resume, epoch ms (NULL when paused)
+        accumulated_ms INTEGER NOT NULL DEFAULT 0,
+        target_ms INTEGER,                    -- countdown length, or stopwatch alarm
+        alarm_fired INTEGER NOT NULL DEFAULT 0,
+        notes TEXT,
+        last_heartbeat INTEGER NOT NULL,
+        FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_sessions_date ON study_sessions (session_date);
@@ -86,8 +111,17 @@ export async function createTables(db: SQLiteDatabase) {
       await db.execAsync("ALTER TABLE study_sessions ADD COLUMN started_at TEXT");
     }
 
+    // NEW: marks sessions that were saved automatically after an app kill / reboot
+    if (!(await hasColumn(db, "study_sessions", "auto_saved"))) {
+      await db.execAsync(
+        "ALTER TABLE study_sessions ADD COLUMN auto_saved INTEGER NOT NULL DEFAULT 0"
+      );
+    }
+
     console.log("tables ready");
   } catch (error) {
     console.log("failed to create tables:", error);
+    // Re-throw: running the app on a half-built schema corrupts data later.
+    throw error;
   }
 }

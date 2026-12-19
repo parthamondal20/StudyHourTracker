@@ -11,13 +11,23 @@ import {
 } from "@/services/sessionServices";
 import { getSubjects } from "@/services/subjectServices";
 import { getTargetsByDate, type Target } from "@/services/targetServices";
+import { dismissAlarmNotification } from "@/services/timerNotifications";
 import {
-  cancelCountdownAlarm,
-  ensureAlarmReady,
-  scheduleCountdownAlarm,
-} from "@/services/timerAlarm";
+  ensureTimerPermissions,
+  maybePromptBatteryOptimization,
+} from "@/services/timerPermissions";
+import {
+  pauseTimer,
+  resetTimer,
+  resumeTimer,
+  saveActiveTimer,
+  startTimer,
+  subscribeTimer,
+  updateTimerNotes,
+} from "@/services/timerService";
+import { useActiveTimer } from "@/hooks/useActiveTimer";
 import { setAudioModeAsync, useAudioPlayer } from "expo-audio";
-import { useFocusEffect } from "expo-router";
+import { useFocusEffect, useLocalSearchParams } from "expo-router";
 import { useSQLiteContext } from "expo-sqlite";
 import {
   Bell,
@@ -93,6 +103,7 @@ const NUM: TextStyle = { fontFamily: MONO, fontVariant: ["tabular-nums"] };
 const H2: TextStyle = { color: C.text, fontSize: 16, fontWeight: "500" };
 
 const COUNTDOWN_PRESETS = [15, 25, 45, 60];
+const STOPWATCH_ALARM_PRESETS = [30, 60, 90, 120];
 const MIN_CUSTOM = 1;
 const MAX_CUSTOM = 600; // 10 hours
 const VIBRATION_PATTERN = [0, 600, 300, 600, 300, 600];
@@ -286,41 +297,51 @@ export default function FocusScreen() {
   const bottomPadding = getFloatingTabBarHeight(insets.bottom) + 24;
 
   const [subjects, setSubjects] = useState<Subject[]>([]);
-  const [subjectId, setSubjectId] = useState<number | null>(null);
+  const [setupSubjectId, setSubjectId] = useState<number | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [mode, setMode] = useState<Mode>("stopwatch");
-  const [targetMinutes, setTargetMinutes] = useState(25);
+  const [setupMode, setMode] = useState<Mode>("stopwatch");
+  const [setupTargetMinutes, setTargetMinutes] = useState(25);
   const [isCustom, setIsCustom] = useState(false);
   const [customText, setCustomText] = useState("30");
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
-  const [kind, setKind] = useState<Kind>("study");
+  const [setupKind, setKind] = useState<Kind>("study");
   const [progress, setProgress] = useState<DailyProgress[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [todayTargets, setTodayTargets] = useState<Target[]>([]);
   const [ringing, setRinging] = useState(false);
 
-  // Timestamp-based timer (accurate in the background)
-  const [startedAt, setStartedAt] = useState<number | null>(null);
-  const [accumulatedMs, setAccumulatedMs] = useState(0);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const sessionStart = useRef<string | null>(null);
-  const alarmScheduledRef = useRef(false);
+  // Persisted timer: survives backgrounding, swipe-away and restarts
+  const { timer, elapsedMs } = useActiveTimer();
+  const [stopwatchAlarmMin, setStopwatchAlarmMin] = useState<number | null>(null);
+  const notesDebounce = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const params = useLocalSearchParams<{ subjectId?: string; kind?: string }>();
 
-  // In-app alarm sound
+  // While a timer exists its own settings win over the setup controls
+  const subjectId = timer?.subject_id ?? setupSubjectId;
+  const mode: Mode = timer?.mode ?? setupMode;
+  const kind: Kind = timer?.kind ?? setupKind;
+  const targetMinutes =
+    timer?.mode === "countdown" && timer.target_ms
+      ? Math.round(timer.target_ms / 60000)
+      : setupTargetMinutes;
+
+  // In-app alarm sound (used while the app is open; the notification covers the rest)
   const alarmPlayer = useAudioPlayer({ uri: ALARM_URI });
 
-  const isRunning = startedAt !== null;
+  const isRunning = timer?.status === "running";
+  const hasStarted = timer !== null;
   const subject = subjects.find((s) => s.id === subjectId) ?? null;
 
-  const elapsedMs = accumulatedMs + (startedAt ? Math.max(nowMs - startedAt, 0) : 0);
   const elapsedSec = Math.floor(elapsedMs / 1000);
   const targetMs = targetMinutes * 60 * 1000;
   const remainingMs = Math.max(targetMs - elapsedMs, 0);
   const remainingSec = Math.ceil(remainingMs / 1000);
   const displaySec = mode === "stopwatch" ? elapsedSec : remainingSec;
-  const hasStarted = elapsedMs > 0;
-  const isFinished = mode === "countdown" && elapsedMs >= targetMs && hasStarted;
+  const isFinished =
+    hasStarted &&
+    mode === "countdown" &&
+    (timer?.status === "completed" || elapsedMs >= targetMs);
 
   const todayTarget = todayTargets.reduce(
     (sum, t) => sum + t.target_minutes + t.test_minutes,
@@ -407,58 +428,42 @@ export default function FocusScreen() {
     setRinging(false);
   }, [alarmPlayer]);
 
-  /* ----- Timer & Completion Logic ----- */
+  /* ----- Alarm & completion events ----- */
 
-  const completeCountdownIfDue = useCallback(
-    async (currentNow: number, isForeground: boolean) => {
-      if (!isRunning || mode !== "countdown" || startedAt === null) return;
-      const totalElapsed = accumulatedMs + Math.max(currentNow - startedAt, 0);
-      if (totalElapsed < targetMs) return;
-
-      setAccumulatedMs(targetMs);
-      setStartedAt(null);
-      setNowMs(currentNow);
-      alarmScheduledRef.current = false;
-
-      if (isForeground) {
-        await cancelCountdownAlarm();
+  // The alarm moment arrived. App open: ring in-app. App closed: the notification rings.
+  useEffect(() => {
+    return subscribeTimer((event) => {
+      if (event === "alarm" && AppState.currentState === "active") {
+        dismissAlarmNotification();
         startRinging();
       }
-    },
-    [accumulatedMs, isRunning, mode, startRinging, startedAt, targetMs]
-  );
-
-  useEffect(() => {
-    if (!isRunning) return;
-    const id = setInterval(() => {
-      const currentNow = Date.now();
-      setNowMs(currentNow);
-      if (mode === "countdown" && AppState.currentState === "active") {
-        const totalElapsed = accumulatedMs + Math.max(currentNow - (startedAt ?? currentNow), 0);
-        if (totalElapsed >= targetMs) {
-          completeCountdownIfDue(currentNow, true);
-        }
-      }
-    }, 250);
-    return () => clearInterval(id);
-  }, [accumulatedMs, completeCountdownIfDue, isRunning, mode, startedAt, targetMs]);
-
-  useEffect(() => {
-    const sub = AppState.addEventListener("change", (nextState) => {
-      const currentNow = Date.now();
-      setNowMs(currentNow);
-      if (nextState === "active") {
-        completeCountdownIfDue(currentNow, true);
-      }
     });
-    return () => sub.remove();
-  }, [completeCountdownIfDue]);
+  }, [startRinging]);
+
+  // If the alarm rang while we were away, silence its notification once we are back
+  const alarmFired = timer?.alarm_fired === 1;
+  useEffect(() => {
+    if (alarmFired) dismissAlarmNotification();
+  }, [alarmFired]);
 
   useEffect(() => {
     return () => {
       Vibration.cancel();
     };
   }, []);
+
+  // Opened from a subject page: preselect the subject and the session type
+  useEffect(() => {
+    const id = Number(params.subjectId);
+    if (id) setSubjectId(id);
+    if (params.kind === "study" || params.kind === "test") setKind(params.kind);
+  }, [params.subjectId, params.kind]);
+
+  // A recovered timer brings its notes back
+  useEffect(() => {
+    if (timer) setNotes(timer.notes ?? "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timer?.started_at]);
 
   /* ----- Custom countdown time ----- */
 
@@ -502,93 +507,91 @@ export default function FocusScreen() {
   const toggle = async () => {
     if (isFinished) return;
 
-    const currentNow = Date.now();
-    setNowMs(currentNow);
+    try {
+      if (timer?.status === "running") {
+        await pauseTimer();
+        return;
+      }
+      if (timer) {
+        await resumeTimer();
+        return;
+      }
 
-    // Pause running timer
-    if (startedAt !== null) {
-      const updatedAccumulated = accumulatedMs + Math.max(currentNow - startedAt, 0);
-      setAccumulatedMs(updatedAccumulated);
-      setStartedAt(null);
-      alarmScheduledRef.current = false;
-      await cancelCountdownAlarm();
-      return;
-    }
-
-    // Start or resume timer
-    if (mode === "countdown") {
-      if (isCustom && !customValid) {
+      if (subjectId === null) {
+        Alert.alert("No subject", "Add a subject on the Subjects tab first");
+        return;
+      }
+      if (mode === "countdown" && isCustom && !customValid) {
         Alert.alert("Invalid time", `Enter between ${MIN_CUSTOM} and ${MAX_CUSTOM} minutes`);
         return;
       }
 
-      const remainingBeforeStartMs = Math.max(targetMs - accumulatedMs, 0);
-      if (remainingBeforeStartMs <= 0) return;
-
-      const allowed = await ensureAlarmReady();
+      const allowed = await ensureTimerPermissions();
       if (!allowed) {
         Alert.alert(
           "Notifications are off",
-          "The alarm will still ring while the app is open. Allow notifications in Settings to hear it when the app is in the background."
+          "The alarm will still ring while the app is open. Allow notifications in Settings to hear it, and to use the timer controls, when the app is in the background."
         );
       }
 
-      try {
-        await scheduleCountdownAlarm(remainingBeforeStartMs / 1000, subject?.name);
-        alarmScheduledRef.current = true;
-      } catch (e) {
-        console.log("Failed to schedule alarm:", e);
-      }
+      await startTimer({
+        subjectId,
+        kind,
+        mode,
+        targetMs:
+          mode === "countdown"
+            ? targetMinutes * 60 * 1000
+            : stopwatchAlarmMin
+              ? stopwatchAlarmMin * 60 * 1000
+              : null,
+        notes,
+      });
+      maybePromptBatteryOptimization();
+    } catch (error) {
+      console.log("Timer action failed:", error);
+      Alert.alert("Timer error", "Something went wrong. Try again.");
     }
-
-    if (!hasStarted) {
-      sessionStart.current = new Date(currentNow).toISOString();
-    }
-    setStartedAt(currentNow);
   };
 
   const reset = async () => {
-    setStartedAt(null);
-    setAccumulatedMs(0);
-    setNowMs(Date.now());
-    sessionStart.current = null;
-    alarmScheduledRef.current = false;
     stopRinging();
-    await cancelCountdownAlarm();
+    setNotes("");
+    try {
+      await resetTimer();
+    } catch (error) {
+      console.log("Failed to reset timer:", error);
+    }
   };
 
   const changeMode = (next: Mode) => {
-    if (isRunning || hasStarted || next === mode) return;
+    if (lockedSetup || next === mode) return;
     setMode(next);
+  };
+
+  // Notes are persisted as you type, so an auto-saved session keeps them
+  const handleNotesChange = (text: string) => {
+    setNotes(text);
+    if (!timer) return;
+    if (notesDebounce.current) clearTimeout(notesDebounce.current);
+    notesDebounce.current = setTimeout(() => {
+      updateTimerNotes(text).catch(() => {});
+    }, 500);
   };
 
   /* ----- Save / delete ----- */
 
   const finishSession = async () => {
     Keyboard.dismiss();
-    if (subjectId === null) {
-      Alert.alert("No subject", "Add a subject on the Subjects tab first");
-      return;
-    }
-    const minutes = Math.round(elapsedSec / 60);
-    if (minutes < 1) {
+    if (!timer || saving) return;
+    if (Math.round(elapsedSec / 60) < 1) {
       Alert.alert("Too short", "Study for at least 30 seconds before saving a session");
       return;
     }
-    if (saving) return;
 
     setSaving(true);
     try {
-      await saveSession(db, {
-        subjectId,
-        date: toKey(new Date()),
-        minutes,
-        kind,
-        mode,
-        notes,
-        startedAt: sessionStart.current,
-      });
-      await reset();
+      await saveActiveTimer({ notes });
+      stopRinging();
       setNotes("");
       await reload();
     } catch (error) {
@@ -621,6 +624,11 @@ export default function FocusScreen() {
 
   const ringColor = isFinished ? C.accent : isRunning ? C.focus : C.textMuted;
   const KindIcon = kind === "test" ? FileText : BookOpen;
+  const alarmActive = isFinished
+    ? false
+    : timer
+      ? timer.target_ms !== null && timer.alarm_fired === 0
+      : mode === "countdown" || stopwatchAlarmMin !== null;
   const loggedMinutes = Math.round(elapsedSec / 60);
   const progressLabel =
     todayTarget > 0 ? `${fmt(todayStudied)} / ${fmt(todayTarget)} goal` : `${fmt(todayStudied)} today`;
@@ -807,6 +815,51 @@ export default function FocusScreen() {
                 ]}
               />
 
+              {mode === "stopwatch" && (
+                <View key="stopwatch-alarm" style={{ gap: 8 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                    <Bell {...ICON} color={C.textMuted} />
+                    <Text style={{ color: C.textSecondary, fontSize: 12 }}>
+                      Ring an alarm after (optional)
+                    </Text>
+                  </View>
+                  <View style={{ flexDirection: "row", gap: 8 }}>
+                    {[null, ...STOPWATCH_ALARM_PRESETS].map((min) => {
+                      const selected = stopwatchAlarmMin === min;
+                      return (
+                        <Pressable
+                          key={min ?? "off"}
+                          onPress={() => setStopwatchAlarmMin(min)}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected }}
+                          style={({ pressed }) => ({
+                            flex: 1,
+                            height: 36,
+                            borderRadius: 10,
+                            borderWidth: 1,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            borderColor: selected ? C.accent : C.hairline,
+                            backgroundColor: selected ? C.accent : pressed ? C.track : C.inset,
+                          })}
+                        >
+                          <Text
+                            style={{
+                              ...NUM,
+                              fontSize: 13,
+                              fontWeight: "500",
+                              color: selected ? C.onAccent : C.text,
+                            }}
+                          >
+                            {min === null ? "Off" : `${min}m`}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+              )}
+
               {mode === "countdown" && (
                 <View key="countdown-setup" style={{ gap: 12 }}>
                   <View style={{ flexDirection: "row", gap: 8 }}>
@@ -989,14 +1042,14 @@ export default function FocusScreen() {
               </Text>
             </Ring>
 
-            {(linkedGoalMin > 0 || (mode === "countdown" && !isFinished)) && (
+            {(linkedGoalMin > 0 || alarmActive) && (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 16, marginTop: 16 }}>
                 {linkedGoalMin > 0 && (
                   <Meta icon={<TargetIcon {...ICON} color={C.textMuted} />}>
                     {fmt(linkedGoalMin)} goal
                   </Meta>
                 )}
-                {mode === "countdown" && !isFinished && (
+                {alarmActive && (
                   <Meta icon={<Bell {...ICON} color={C.textMuted} />}>Alarm on</Meta>
                 )}
               </View>
@@ -1006,7 +1059,7 @@ export default function FocusScreen() {
           {/* Task intent (saved as the session note) */}
           <TextInput
             value={notes}
-            onChangeText={setNotes}
+            onChangeText={handleNotesChange}
             placeholder="What are you focusing on?"
             placeholderTextColor={C.textMuted}
             selectionColor={C.accent}
